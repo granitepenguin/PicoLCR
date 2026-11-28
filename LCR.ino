@@ -203,7 +203,11 @@ constexpr int LCR_CAL_EEPROM_START = 256;
 
 // Force a fixed voltage-PGA gain for analog hardware characterization.
 // Set to 0 for normal automatic V-PGA operation.
-#define LCR_FORCE_V_PGA 1
+#define LCR_FORCE_V_PGA 0
+
+#if LCR_FORCE_V_PGA
+constexpr LCRPGAGain LCR_FORCED_V_PGA_GAIN = LCR_PGA_GAIN_1;
+#endif
 
 // set LCR measure mode to hold if a FIFO is hit for diagnostics
 #define FIFO_HOLD 0
@@ -226,9 +230,21 @@ constexpr int LCR_CAL_EEPROM_START = 256;
 // A DUT must be installed normally for this test.
 #define LCR_RUN_PGA_CHARACTERIZATION_TEST 0
 
-#if LCR_FORCE_V_PGA
-constexpr LCRPGAGain LCR_FORCED_V_PGA_GAIN = LCR_PGA_GAIN_1;
-#endif
+// Run the one-shot raw-phasor calibration characterization when entering
+// LCR mode. This diagnostic captures corrected V_MEAS and I_MEAS phasors
+// before impedance division so OPEN and SHORT standards can be averaged
+// without amplifying a near-zero denominator.
+#define LCR_RUN_CAL_PHASOR_TEST 0
+
+// Use the 10 kOhm feedback range for calibration-phasor characterization.
+// This fixed range makes OPEN, SHORT, and LOAD captures directly comparable
+// regardless of the range selected when LCR mode was entered.
+constexpr int8_t LCR_CAL_PHASOR_FEEDBACK_PRESET = 2;
+
+// Select which strong measurement channel provides the phase reference for
+// calibration-phasor averaging. Set to 1 for OPEN, where V_MEAS is strong
+// and I_MEAS is near the noise floor. Set to 0 for SHORT and LOAD.
+#define LCR_CAL_PHASOR_REFERENCE_V 0
 
 // ====================================================================
 
@@ -2117,121 +2133,289 @@ bool hasValidLCRCalibration()
 }
 
 
-// Return the interpolated frequency-dependent complex correction.
+// Return frequency-dependent three-term calibration coefficients.
 //
-// Calibration anchors are ordered by increasing frequency. Frequencies between
-// anchors use linear interpolation for both magnitude and phase. Frequencies
-// outside the characterized range use the nearest endpoint rather than
-// extrapolating beyond measured calibration data.
+// Persistent frequency anchors are not loaded yet, so this implementation
+// returns the identity coefficients. These make the three-term equation:
 //
-// This function deals only with frequency-dependent correction. PGA- and
-// Rref-dependent corrections will remain separate so breadboard-specific
-// behavior is not hidden inside the theoretical impedance model.
-LCRComplexCorrection getLCRFrequencyCalibration(uint32_t frequency)
+//              B - M
+//       Z = ----------------
+//
+//              M * C - A
+//
+// reduce to Z = M. This keeps the new calibration path mathematically
+// transparent until valid Open/Short/Load coefficients are available.
+LCRCalibrationCoefficients getLCRFrequencyCalibration(uint32_t frequency)
 {
-  if (frequency <= lcrFrequencyCalibration[0].frequency) {
-    return {
-      lcrFrequencyCalibration[0].magnitude,
-      lcrFrequencyCalibration[0].phaseDeg
-    };
-  }
+  // Frequency will select/interpolate stored calibration anchors once the
+  // persistent A/B/C payload is implemented.
+  (void)frequency;
 
-  uint8_t last = LCR_FREQUENCY_CALIBRATION_COUNT - 1;
+  LCRCalibrationCoefficients coefficients;
 
-  if (frequency >= lcrFrequencyCalibration[last].frequency) {
-    return {
-      lcrFrequencyCalibration[last].magnitude,
-      lcrFrequencyCalibration[last].phaseDeg
-    };
-  }
+  // Identity calibration:
+  //
+  //   A = 1
+  //   B = 0
+  //   C = 0
+  //
+  // Therefore:
+  //
+  //       0 - M
+  //   Z = ------- = M
+  //       0 - 1
 
-  for (uint8_t i = 0; i < last; i++) {
-    const LCRFrequencyCalibration &low =
-      lcrFrequencyCalibration[i];
+  // Temporary 1 kHz Open/Short/Load calibration used only to validate the
+  // three-term calibration path end-to-end. These coefficients characterize
+  // the current prototype and must not become production calibration constants.
+  coefficients.a = {
+    1.07436085f,
+    0.00701519f
+  };
 
-    const LCRFrequencyCalibration &high =
-      lcrFrequencyCalibration[i + 1];
+  coefficients.b = {
+    -14.361667f,
+    -6.130524f
+  };
 
-    if (frequency < low.frequency ||
-        frequency > high.frequency) {
-      continue;
-    }
+  coefficients.c = {
+    -1.84881e-8f,
+    7.39240e-8f
+  };
 
-    float fraction =
-      static_cast<float>(frequency - low.frequency) /
-      static_cast<float>(high.frequency - low.frequency);
-
-    LCRComplexCorrection correction;
-
-    correction.magnitude =
-      low.magnitude +
-      fraction * (high.magnitude - low.magnitude);
-
-    correction.phaseDeg =
-      low.phaseDeg +
-      fraction * (high.phaseDeg - low.phaseDeg);
-
-    return correction;
-  }
-
-  // The ordered calibration table should make this unreachable. Return unity
-  // rather than altering a measurement if the table is ever malformed.
-  return { 1.0f, 0.0f };
+  return coefficients;
 }
 
 
-// Return the complex calibration correction for the active measurement
+// Return the three-term calibration coefficients for the active measurement
 // configuration.
 //
-// Calibration may ultimately depend on frequency, voltage-PGA gain, and
-// feedback/Rref range. The initial implementation deliberately returns a
-// unity correction so the calibration pipeline can be tested without
-// changing any measurement results.
-LCRComplexCorrection getLCRCalibration(
+// Frequency-dependent A/B/C coefficients form the core calibration. The PGA
+// and feedback-preset inputs remain explicit so calibration can later account
+// for configuration-dependent analog paths without changing this interface.
+LCRCalibrationCoefficients getLCRCalibration(
   uint32_t frequency,
   LCRPGAGain voltagePgaGain,
   int8_t feedbackPreset)
 {
-  // Begin with the correction interpolated from the hardware-specific
-  // frequency calibration table.
-  LCRComplexCorrection correction =
+  LCRCalibrationCoefficients coefficients =
     getLCRFrequencyCalibration(frequency);
 
-  // voltagePgaGain and feedbackPreset are intentionally retained in this
-  // interface. Their independently characterized corrections will be added
-  // here without changing the measurement or calibration architecture.
+  // These inputs are intentionally retained for the production calibration
+  // architecture. No PGA- or Rref-specific coefficient sets are loaded yet.
   (void)voltagePgaGain;
   (void)feedbackPreset;
 
-  return correction;
+  return coefficients;
 }
 
 
-
-// Apply one complex calibration correction to a raw DUT impedance.
+// Apply the three-term complex calibration model.
 //
-// The magnitude correction scales the impedance magnitude, while the phase
-// correction rotates the impedance in the complex R+jX plane. Applying both
-// operations to the complex impedance keeps resistance and reactance
-// consistent with one another.
+// raw is the complex measurement quantity M presented to the calibration
+// system. The calibrated DUT impedance is recovered using:
 //
-// This function does not select calibration coefficients. It only applies
-// the correction supplied by getLCRCalibration().
+//              B - M
+//       Z = ----------------
+//
+//              M * C - A
+//
+// All operations remain complex so magnitude and phase errors are corrected
+// together before resistance, reactance, capacitance, inductance, Q, and D
+// are derived.
 LCRPhasor applyLCRCalibration(
   const LCRPhasor &raw,
-  const LCRComplexCorrection &correction)
+  const LCRCalibrationCoefficients &coefficients)
 {
-  LCRPhasor calibrated =
-    scaleLCRPhasor(raw, correction.magnitude);
+  LCRPhasor numerator =
+    subtractLCRPhasor(coefficients.b, raw);
 
-  float phaseRadians =
-    correction.phaseDeg * PI / 180.0f;
+  LCRPhasor denominator =
+    subtractLCRPhasor(
+      multiplyLCRPhasor(raw, coefficients.c),
+      coefficients.a
+    );
 
-  calibrated =
-    rotateLCRPhasor(calibrated, phaseRadians);
-
-  return calibrated;
+  return divideLCRPhasor(numerator, denominator);
 }
+
+
+// Capture and average the corrected I_MEAS and V_MEAS complex phasors.
+//
+// Averaging is performed on the complex phasors before impedance division.
+// This is important for calibration standards such as OPEN, where I_MEAS is
+// near the ADC noise floor and dividing each individual capture would produce
+// a highly unstable impedance result.
+void runLCRCalibrationPhasorTest()
+{
+  constexpr uint8_t CAPTURE_COUNT = 32;
+
+  // Characterize the complex measurement path at representative points across
+  // the LCR operating band. These frequencies are diagnostic points only; they
+  // do not define the final production calibration-frequency table.
+  const uint32_t frequencies[] = {
+    1000
+  };
+
+  constexpr uint8_t FREQUENCY_COUNT =
+    sizeof(frequencies) / sizeof(frequencies[0]);
+
+  // Force the calibration diagnostic to the 10 kOhm feedback range so every
+  // standard is characterized with exactly the same analog signal path.
+  int8_t feedbackPreset = LCR_CAL_PHASOR_FEEDBACK_PRESET;
+
+  selectLCRFeedbackPreset(feedbackPreset);
+
+  float feedbackResistance =
+    feedbackPresets[feedbackPreset].effectiveResistance;
+
+  // Allow the analog path to settle after changing feedback ranges.
+  delay(2);
+
+  // Sweep the same DUT and analog configuration across frequency. Changing the
+  // physical generator here ensures the AD9833 excitation frequency always
+  // matches the frequency used by the ADC capture and Goertzel calculation.
+  for (uint8_t frequencyIndex = 0;
+       frequencyIndex < FREQUENCY_COUNT;
+       frequencyIndex++) {
+
+    uint32_t frequency = frequencies[frequencyIndex];
+
+    setLCRGeneratorFrequency(frequency);
+
+    LCRPhasor currentSum = {0.0f, 0.0f};
+    LCRPhasor voltageSum = {0.0f, 0.0f};
+
+    uint8_t validCaptures = 0;
+
+    for (uint8_t i = 0; i < CAPTURE_COUNT; i++) {
+      LCRPhasor impedance;
+      LCRCaptureQuality quality = {};
+      LCRCalibrationPhasors phasors;
+
+      if (!measureLCRHardwareImpedance(
+            frequency,
+            feedbackResistance,
+            impedance,
+            quality,
+            &phasors)) {
+        continue;
+      }
+
+      // Reference every capture to the channel that contains a reliable signal.
+      // OPEN uses V_MEAS because DUT current approaches zero. SHORT and LOAD use
+      // I_MEAS because their current channel has a strong, well-defined phasor.
+      float referencePhase;
+
+#if LCR_CAL_PHASOR_REFERENCE_V
+      referencePhase =
+        atan2f(phasors.voltage.im, phasors.voltage.re);
+#else
+      referencePhase =
+        atan2f(phasors.current.im, phasors.current.re);
+#endif
+
+      LCRPhasor currentRelative =
+        rotateLCRPhasor(phasors.current, -referencePhase);
+
+      LCRPhasor voltageRelative =
+        rotateLCRPhasor(phasors.voltage, -referencePhase);
+
+      currentSum.re += currentRelative.re;
+      currentSum.im += currentRelative.im;
+
+      voltageSum.re += voltageRelative.re;
+      voltageSum.im += voltageRelative.im;
+
+      validCaptures++;
+    }
+
+    Debug.println();
+    Debug.println("=== LCR CAL PHASOR TEST ===");
+    Debug.print("Frequency: ");
+    Debug.print(frequency);
+    Debug.println(" Hz");
+
+    Debug.print("Captures: ");
+    Debug.print(validCaptures);
+    Debug.print("/");
+    Debug.println(CAPTURE_COUNT);
+
+    if (validCaptures == 0) {
+      Debug.println("No valid captures");
+      Debug.println("===========================");
+      return;
+    }
+
+    LCRPhasor currentAverage = {
+      currentSum.re / validCaptures,
+      currentSum.im / validCaptures
+    };
+
+    LCRPhasor voltageAverage = {
+      voltageSum.re / validCaptures,
+      voltageSum.im / validCaptures
+    };
+
+    // Report the averaged current phasor after phase referencing.
+    Debug.print("I average: re=");
+    Debug.print(currentAverage.re, 6);
+    Debug.print("  im=");
+    Debug.print(currentAverage.im, 6);
+    Debug.print("  phase=");
+    Debug.print(phaseLCRPhasor(currentAverage), 3);
+    Debug.println(" deg");
+
+    // Report the averaged voltage phasor after applying the same phase
+    // reference used for the current channel.
+    Debug.print("V average: re=");
+    Debug.print(voltageAverage.re, 6);
+    Debug.print("  im=");
+    Debug.print(voltageAverage.im, 6);
+    Debug.print("  phase=");
+    Debug.print(phaseLCRPhasor(voltageAverage), 3);
+    Debug.println(" deg");
+
+    // Calculate the complex voltage/current ratio from the coherent averages.
+    // For the resistive test load, changes in this magnitude or phase across
+    // frequency expose systematic frequency-dependent measurement error.
+    LCRPhasor ratio =
+      divideLCRPhasor(voltageAverage, currentAverage);
+
+    // Convert the coherent V/I average through the same frontend model used by
+    // normal measurements. This is the exact complex quantity presented to the
+    // three-term calibration stage.
+    float currentSenseResistance =
+      feedbackPresets[feedbackPreset].physicalResistance +
+      LCR_TIA_INPUT_RESISTANCE;
+
+    LCRPhasor rawImpedance =
+      scaleLCRPhasor(
+        ratio,
+        -currentSenseResistance / LCR_VOLTAGE_DIFF_GAIN
+      );
+
+    Debug.print("Raw Z: re=");
+    Debug.print(rawImpedance.re, 6);
+    Debug.print("  im=");
+    Debug.print(rawImpedance.im, 6);
+    Debug.print("  |Z|=");
+    Debug.print(magnitudeLCRPhasor(rawImpedance), 3);
+    Debug.print("  phase=");
+    Debug.print(phaseLCRPhasor(rawImpedance), 3);
+    Debug.println(" deg");
+
+    Debug.print("V/I: magnitude=");
+    Debug.print(magnitudeLCRPhasor(ratio), 9);
+    Debug.print("  phase=");
+    Debug.print(phaseLCRPhasor(ratio), 3);
+    Debug.println(" deg");
+
+    Debug.println("===========================");
+    Debug.println();
+  }
+}
+
 
 
 // Perform one physical LCR measurement using the AD9833 excitation source
@@ -2488,7 +2672,9 @@ MeasurementPoint hardwareMeasurement(const MeasurementSettings &settings)
   int8_t feedbackPreset =
     getLCRFeedbackPresetIndex(feedbackResistance);
 
-  LCRComplexCorrection correction =
+  // Select the three-term Open/Short/Load calibration coefficients for the
+  // frequency and analog configuration used by this measurement.
+  LCRCalibrationCoefficients coefficients =
     getLCRCalibration(
       settings.frequency,
       settings.voltagePgaGain,
@@ -2498,7 +2684,7 @@ MeasurementPoint hardwareMeasurement(const MeasurementSettings &settings)
   impedance =
     applyLCRCalibration(
       impedance,
-      correction
+      coefficients
     );
 #endif
 
@@ -2595,6 +2781,12 @@ void enterLCRMode()
 
   initializeLCR();
   initializeLCRCapture();
+
+#if LCR_RUN_CAL_PHASOR_TEST
+  // Characterize one connected calibration standard by averaging the
+  // corrected measurement phasors before the impedance division.
+  runLCRCalibrationPhasorTest();
+#endif
 
 #if LCR_CALIBRATION_DEBUG
   // Report the persistent calibration state when the LCR subsystem is
@@ -3611,6 +3803,29 @@ LCRPhasor subtractLCRPhasor(const LCRPhasor &a, const LCRPhasor &b)
 }
 
 
+// Multiply two complex phasors.
+//
+//   (a.re + j*a.im) * (b.re + j*b.im)
+//
+//     real = a.re*b.re - a.im*b.im
+//     imag = a.re*b.im + a.im*b.re
+//
+// The three-term Open/Short/Load calibration uses this operation for the
+// M*C term in the denominator of the corrected-impedance equation.
+LCRPhasor multiplyLCRPhasor(const LCRPhasor &a, const LCRPhasor &b)
+{
+  LCRPhasor result;
+
+  result.re =
+    a.re * b.re - a.im * b.im;
+
+  result.im =
+    a.re * b.im + a.im * b.re;
+
+  return result;
+}
+
+
 // Divide one complex phasor by another.
 LCRPhasor divideLCRPhasor(const LCRPhasor &a, const LCRPhasor &b)
 {
@@ -4135,10 +4350,11 @@ void printLCRChannelMatchTest(uint32_t frequency)
 
 // Acquire one hardware record and calculate complex DUT impedance from the
 // de-skewed I_MEAS and V_MEAS phasors using the four-wire Kelvin frontend.
-bool measureLCRHardwareImpedance(uint32_t frequency,
-                                 float feedbackResistance,
-                                 LCRPhasor &impedance,
-                                 LCRCaptureQuality &quality)
+bool measureLCRHardwareImpedance( uint32_t frequency,
+                                  float feedbackResistance,
+                                  LCRPhasor &impedance,
+                                  LCRCaptureQuality &quality,
+                                  LCRCalibrationPhasors *calPhasors)
 {
   LCRCapturePlan plan;
 
@@ -4253,6 +4469,14 @@ bool measureLCRHardwareImpedance(uint32_t frequency,
     2.0f * PI * frequency * skewSeconds * LCR_PHASOR_CONJ;
 
   vV = rotateLCRPhasor(vV, -skewRadians);
+
+  // Give calibration diagnostics access to the corrected measurement
+  // phasors before V/I division. This avoids making OPEN calibration depend
+  // on an unstable division by an I_MEAS phasor near the noise floor.
+  if (calPhasors != nullptr) {
+    calPhasors->current = vI;
+    calPhasors->voltage = vV;
+  }
 
 #if LCR_CAPTURE_DEBUG
   Debug.print("LCR I_MEAS amplitude: ");

@@ -686,41 +686,62 @@ struct LCRPhasor
   float im;
 };
 
-
-// Represents one complex calibration correction applied to a measured
-// impedance. The magnitude term scales |Z| while phaseDeg rotates the
-// complex impedance in the R+jX plane.
-//
-// Keeping calibration in this form allows one correction to fix both the
-// resistive and reactive components before Rs, Cs, Ls, Rp, Cp, Q, and D
-// are derived from the corrected impedance.
-struct LCRComplexCorrection
+// Holds the corrected measurement phasors used to characterize calibration
+// standards before the V/I impedance division is performed.
+struct LCRCalibrationPhasors
 {
-  float magnitude;
-  float phaseDeg;
+  LCRPhasor current;
+  LCRPhasor voltage;
 };
 
-// Defines one frequency anchor used by the complex calibration system.
+// Three complex coefficients describing one Open/Short/Load calibration.
 //
-// The magnitude and phase values are empirical corrections for a particular
-// assembled analog implementation. They are not part of the theoretical LCR
-// measurement model and must be regenerated when the analog hardware changes.
+// The measured complex ratio M is related to the actual DUT impedance Z by:
 //
-// Intermediate measurement frequencies are corrected by interpolation between
-// adjacent calibration anchors.
+//              A * Z + B
+//       M = ----------------
+//              C * Z + 1
+//
+// Solving this relationship for the corrected DUT impedance gives:
+//
+//              B - M
+//       Z = ----------------
+//              M * C - A
+//
+// A, B, and C are determined from measured OPEN, SHORT, and known LOAD
+// standards. Keeping all three coefficients complex allows one calibration
+// model to correct systematic magnitude and phase errors together.
+struct LCRCalibrationCoefficients
+{
+  LCRPhasor a;
+  LCRPhasor b;
+  LCRPhasor c;
+};
+
+
+// Defines one frequency anchor for the three-term complex calibration.
+//
+// Each anchor contains the A/B/C coefficients measured for the assembled
+// instrument at that frequency. Coefficients at intermediate measurement
+// frequencies can later be interpolated between adjacent anchors.
+//
+// These values characterize the individual instrument. Breadboard-derived
+// coefficients must not be used as production-board calibration constants.
 struct LCRFrequencyCalibration
 {
   uint32_t frequency;
-  float magnitude;
-  float phaseDeg;
+  LCRCalibrationCoefficients coefficients;
 };
 
 // Identifies a valid LCR instrument-calibration block in persistent storage.
 // The version allows future firmware to reject calibration data whose layout
 // is incompatible with the format expected by that firmware.
 constexpr uint32_t LCR_CALIBRATION_MAGIC = 0x4C435243UL; // "LCRC"
-constexpr uint16_t LCR_CALIBRATION_VERSION = 1;
 
+// Version 2 introduces frequency-dependent three-term complex A/B/C
+// calibration coefficients. Version 1 contained no usable payload and must
+// not be interpreted as the new coefficient format.
+constexpr uint16_t LCR_CALIBRATION_VERSION = 2;
 
 // Header stored at the beginning of the persistent LCR calibration region.
 //
@@ -748,10 +769,15 @@ MeasurementPoint measureImpedance(const MeasurementSettings &settings);
 
 // Acquire one physical LCR measurement and return complex DUT impedance
 // together with the ADC signal quality used for autoranging.
-bool measureLCRHardwareImpedance(uint32_t frequency,
-                                 float feedbackResistance,
-                                 LCRPhasor &impedance,
-                                 LCRCaptureQuality &quality);
+// calPhasors is optional. When supplied by a calibration diagnostic, it
+// receives the fully corrected I_MEAS and V_MEAS phasors immediately before
+// impedance division. Normal measurements pass no pointer and are unchanged.
+bool measureLCRHardwareImpedance(
+  uint32_t frequency,
+  float feedbackResistance,
+  LCRPhasor &impedance,
+  LCRCaptureQuality &quality,
+  LCRCalibrationPhasors *calPhasors = nullptr);
 
 // Reserve the full Sweep display sprite before networking can fragment heap.
 bool reserveLCRSweepSprite();
