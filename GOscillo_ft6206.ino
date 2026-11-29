@@ -61,6 +61,10 @@ Adafruit_NeoPixel pixels(1, DIN_PIN, NEO_GRB + NEO_KHZ800);
 //
 #include "LCR.h"
 
+// Generic touchscreen numeric-entry widget. The implementation is independent
+// of Scope and LCR so other instrument settings can reuse it later.
+#include "NumberPad.h"
+
 // ADC DMA ownership helpers
 void stopScopeAdc();
 void restoreScopeAdc();

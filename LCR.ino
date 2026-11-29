@@ -489,6 +489,89 @@ volatile LCRWebSweepProgress lcrWebSweepProgress = {};
 // Holds the latest completed Sweep point published for Core 1.
 volatile LCRWebSweepResult lcrWebSweepResult = {};
 
+// Actual resistance of the user's LOAD calibration standard in ohms.
+//
+// This value is entered at runtime rather than assuming a nominal 10 kOhm
+// standard. The calibration solver will use this as the known impedance of
+// the LOAD standard.
+float lcrCalibrationLoadResistance = 10000.0f;
+
+// Identifies the three physical standards used by the runtime calibration
+// process. Each standard is captured independently before coefficients are
+// calculated.
+enum LCRCalibrationStandard
+{
+  LCR_CAL_STANDARD_OPEN,
+  LCR_CAL_STANDARD_SHORT,
+  LCR_CAL_STANDARD_LOAD
+};
+
+
+// Stores one completed calibration-standard capture.
+//
+// The complex measurement will hold the coherently averaged impedance-domain
+// result produced by the existing calibration capture routine. valid remains
+// false until that standard has been successfully captured.
+struct LCRCalibrationStandardCapture
+{
+  bool valid;
+  LCRPhasor measurement;
+};
+
+
+// Runtime calibration captures.
+//
+// These remain in RAM while the user performs OPEN, SHORT, and LOAD
+// measurements. Persistent storage will be added after the complete runtime
+// calibration workflow has been validated.
+LCRCalibrationStandardCapture lcrCalibrationOpen = {
+  false,
+  {0.0f, 0.0f}
+};
+
+LCRCalibrationStandardCapture lcrCalibrationShort = {
+  false,
+  {0.0f, 0.0f}
+};
+
+LCRCalibrationStandardCapture lcrCalibrationLoad = {
+  false,
+  {0.0f, 0.0f}
+};
+
+
+// Feedback range used for runtime calibration.
+//
+// Begin with the 10 kOhm range used during development characterization.
+// This is runtime state rather than a compile-time diagnostic selection.
+int8_t lcrCalibrationFeedbackPreset = 2;
+
+// True while the Calibration tab is using NumberPad to edit the LOAD
+// standard. This distinguishes NumberPad completion from normal Cal-tab use.
+bool lcrCalibrationEditingLoad = false;
+
+
+// Open the reusable NumberPad to edit the LOAD calibration resistance.
+//
+// A fresh configuration is constructed from the current LOAD value so
+// Cancel preserves that value while OK can replace it.
+void openLCRCalibrationLoadEditor()
+{
+  NumberPadConfig config = {
+    "LOAD Resistance",
+    "Ohm",
+    lcrCalibrationLoadResistance,
+    1.0f,
+    10000000.0f,
+    2,
+    true,
+    true
+  };
+
+  lcrCalibrationEditingLoad = true;
+  openNumberPad(config);
+}
+
 // Publish one completed LCR measurement for the web interface.
 //
 // Core 0 calls this only after measurement processing is complete. The
@@ -1145,6 +1228,54 @@ const char *getLCRSweepPlotLabel()
   }
 
   return "|Z|";
+}
+
+
+// Return the drawing and touch region for one Calibration-screen button.
+//
+// Removing the redundant screen title provides enough vertical space to keep
+// the three standard captures well separated from the final Calculate action.
+// Drawing and touch handling share these rectangles.
+LCRRect getLCRCalibrationButton(uint8_t index)
+{
+  const LCRRect &c = lcrLayout.content;
+
+  constexpr int16_t BUTTON_X_OFFSET = 190;
+  constexpr int16_t BUTTON_WIDTH = 100;
+  constexpr int16_t BUTTON_HEIGHT = 25;
+
+  int16_t y;
+
+  switch (index) {
+    case 0:  // LOAD Value Edit
+      y = c.y + 12;
+      break;
+
+    case 1:  // OPEN Capture
+      y = c.y + 58;
+      break;
+
+    case 2:  // SHORT Capture
+      y = c.y + 96;
+      break;
+
+    case 3:  // LOAD Capture
+      y = c.y + 134;
+      break;
+
+    default: // Calculate O/S/L coefficients
+      y = c.y + 178;
+      break;
+  }
+
+  LCRRect rect = {
+    static_cast<int16_t>(c.x + BUTTON_X_OFFSET),
+    y,
+    BUTTON_WIDTH,
+    BUTTON_HEIGHT
+  };
+
+  return rect;
 }
 
 
@@ -2849,6 +2980,35 @@ void exitLCRMode()
 // interfaces operate the same instrument controls and navigation.
 void handleLCRInputTouch(uint16_t x, uint16_t y)
 {
+  // NumberPad has exclusive touchscreen ownership while the Calibration LOAD
+  // editor is active. Handle completion here so the generic NumberPad remains
+  // unaware of LCR settings or screen behavior.
+  if (lcrCalibrationEditingLoad &&
+      numberPadIsActive()) {
+
+    NumberPadResult result =
+      handleNumberPadTouch(x, y);
+
+    if (result == NUMBER_PAD_ACCEPTED) {
+      // Commit the new LOAD resistance only after NumberPad has validated it.
+      lcrCalibrationLoadResistance =
+        getNumberPadValue();
+
+      lcrCalibrationEditingLoad = false;
+      lcrDisplayDirty = true;
+
+      drawLCRScreen();
+    }
+    else if (result == NUMBER_PAD_CANCELLED) {
+      // Cancel leaves the previously configured LOAD resistance unchanged.
+      lcrCalibrationEditingLoad = false;
+      lcrDisplayDirty = true;
+
+      drawLCRScreen();
+    }
+    return;
+  }
+
   //
   // Top-level analyzer tabs
   //
@@ -2899,6 +3059,17 @@ void handleLCRInputTouch(uint16_t x, uint16_t y)
 
   if (lcrUIState == LCR_UI_SWEEP_PLOT_SELECT) {
     handleLCRSweepPlotSelectorTouch(x, y);
+    return;
+  }
+
+  //
+  // Calibration controls
+  //
+  if (lcrTab == LCR_TAB_CALIBRATION &&
+      lcrUIState == LCR_UI_NORMAL &&
+      pointInLCRRect(x, y, lcrLayout.content)) {
+
+    handleLCRCalibrationTouch(x, y);
     return;
   }
 
@@ -6072,6 +6243,68 @@ void handleLCRSweepResultsTouch(uint16_t x, uint16_t y)
 }
 
 
+// Handle controls on the runtime Calibration screen.
+//
+// Capture buttons are wired into the UI in this milestone but intentionally
+// do not perform hardware acquisition yet. The next milestone will connect
+// them to the existing coherent calibration capture routine.
+void handleLCRCalibrationTouch(uint16_t x, uint16_t y)
+{
+  // Edit the actual resistance of the user's LOAD standard.
+  if (pointInLCRRect(
+        x,
+        y,
+        getLCRCalibrationButton(0))) {
+
+    openLCRCalibrationLoadEditor();
+    return;
+  }
+
+  // OPEN capture control.
+  if (pointInLCRRect(
+        x,
+        y,
+        getLCRCalibrationButton(1))) {
+
+    return;
+  }
+
+  // SHORT capture control.
+  if (pointInLCRRect(
+        x,
+        y,
+        getLCRCalibrationButton(2))) {
+
+    return;
+  }
+
+  // LOAD capture control.
+  if (pointInLCRRect(
+        x,
+        y,
+        getLCRCalibrationButton(3))) {
+
+    return;
+  }
+
+  // Calculate is intentionally inactive until all three standard captures
+  // are valid and the coefficient solver is connected.
+  if (pointInLCRRect(
+        x,
+        y,
+        getLCRCalibrationButton(4))) {
+
+    if (!lcrCalibrationOpen.valid ||
+        !lcrCalibrationShort.valid ||
+        !lcrCalibrationLoad.valid) {
+      return;
+    }
+
+    return;
+  }
+}
+
+
 // Handle direct controls on the Settings tab.
 void handleLCRSettingsTouch(uint16_t x, uint16_t y)
 {
@@ -6998,7 +7231,6 @@ void drawLCRSweepDensitySelector()
 }
 
 
-
 // Draw the interactive Sweep action footer used by Sweep Setup.
 void drawLCRSweepFooter()
 {
@@ -7888,6 +8120,150 @@ void returnToLCRMeasureScreen()
 }
 
 
+// Draw the runtime Open/Short/Load calibration screen.
+//
+// The LOAD value describes the user's known calibration resistor. OPEN,
+// SHORT, and LOAD are captured independently. Calculate becomes available
+// only after all three standards have valid measurements.
+void drawLCRCalibration()
+{
+  const LCRRect &content = lcrLayout.content;
+
+  display.fillRect(
+    content.x,
+    content.y,
+    content.w,
+    content.h,
+    BGCOLOR
+  );
+
+  //
+  // LOAD standard configuration
+  //
+
+  display.setTextSize(1);
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+
+  display.setCursor(content.x + 8, content.y + 4);
+  display.print("LOAD Value");
+
+  // Format the user-entered LOAD resistance for compact display while
+  // retaining its actual value internally in ohms.
+  LCRFormattedValue formatted;
+
+  if (lcrCalibrationLoadResistance >= 1000000.0f) {
+    formatted = formatEngineeringValue(
+      lcrCalibrationLoadResistance,
+      1.0e-6f,
+      "MOhm",
+      3
+    );
+  }
+  else if (lcrCalibrationLoadResistance >= 1000.0f) {
+    formatted = formatEngineeringValue(
+      lcrCalibrationLoadResistance,
+      1.0e-3f,
+      "kOhm",
+      3
+    );
+  }
+  else {
+    formatted = formatEngineeringValue(
+      lcrCalibrationLoadResistance,
+      1.0f,
+      "Ohm",
+      2
+    );
+  }
+
+  display.setTextSize(2);
+  display.setTextColor(HIGHCOLOR, BGCOLOR);
+
+  display.setCursor(content.x + 8, content.y + 18);
+  display.print(formatted.value);
+  display.print(" ");
+  display.print(formatted.unit);
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(0),
+    "Edit",
+    false
+  );
+
+  //
+  // Calibration-standard captures
+  //
+
+  display.setTextSize(1);
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+
+  display.setCursor(content.x + 8, content.y + 47);
+  display.print("Calibration Standards");
+
+  // OPEN standard.
+  display.setCursor(content.x + 8, content.y + 66);
+  display.print("OPEN");
+
+  display.setCursor(content.x + 110, content.y + 66);
+  display.print(
+    lcrCalibrationOpen.valid ? "OK" : "---"
+  );
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(1),
+    "Capture",
+    false
+  );
+
+  // SHORT standard.
+  display.setCursor(content.x + 8, content.y + 104);
+  display.print("SHORT");
+
+  display.setCursor(content.x + 110, content.y + 104);
+  display.print(
+    lcrCalibrationShort.valid ? "OK" : "---"
+  );
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(2),
+    "Capture",
+    false
+  );
+
+  // LOAD is the physical resistor whose known value is configured above.
+  display.setCursor(content.x + 8, content.y + 142);
+  display.print("LOAD");
+
+  display.setCursor(content.x + 110, content.y + 142);
+  display.print(
+    lcrCalibrationLoad.valid ? "OK" : "---"
+  );
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(3),
+    "Capture",
+    false
+  );
+
+  //
+  // Calibration measurement configuration
+  //
+
+  // Calculate solves the O/S/L calibration coefficients. It does not
+  // calculate or modify Rref.
+  bool ready =
+    lcrCalibrationOpen.valid &&
+    lcrCalibrationShort.valid &&
+    lcrCalibrationLoad.valid;
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(4),
+    "Calculate",
+    false,
+    ready
+  );
+}
+
 
 // Draw the complete static LCR analyzer interface.
 // Common navigation is drawn first, followed by content belonging to the
@@ -7921,12 +8297,20 @@ void drawLCRScreen()
       }
       break;
 
-      case LCR_TAB_CALIBRATION:
-        break;
+    case LCR_TAB_CALIBRATION:
+      // NumberPad temporarily owns the complete display while the LOAD standard
+      // is being edited. Otherwise draw the normal Calibration screen.
+      if (lcrCalibrationEditingLoad &&
+          numberPadIsActive()) {
+        drawNumberPad();
+      } else {
+        drawLCRCalibration();
+      }
+      break;
 
-      case LCR_TAB_SETTINGS:
-        drawLCRSettings();
-        break;
+    case LCR_TAB_SETTINGS:
+      drawLCRSettings();
+      break;
   }
 }
 
