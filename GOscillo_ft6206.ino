@@ -310,7 +310,7 @@ initializeLCRGenerator();
 //  Serial.println("core0:start....");
 //  multicore_launch_core1(loop1);
 #ifdef EEPROM_START
-  EEPROM.begin(512);                    // set EEPROM size. Necessary for Raspberry Pi Pico
+  EEPROM.begin(2048);                   // set EEPROM size. Necessary for Raspberry Pi Pico
   loadEEPROM();                         // read last settings from EEPROM
 #else
   set_default();

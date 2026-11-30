@@ -84,6 +84,21 @@ struct LCRCaptureQuality
 };
 
 
+// Classifies whether one hardware acquisition contains enough trustworthy
+// information to be retained for calibration or characterization.
+//
+// The specific channel requirements depend on what is being measured, so the
+// caller can independently require useful current and voltage signals.
+enum LCRCaptureUsability
+{
+  LCR_CAPTURE_USABLE,
+  LCR_CAPTURE_CURRENT_TOO_LOW,
+  LCR_CAPTURE_VOLTAGE_TOO_LOW,
+  LCR_CAPTURE_CURRENT_SATURATED,
+  LCR_CAPTURE_VOLTAGE_SATURATED
+};
+
+
 // Stores the measurement data retained for one frequency-sweep point.
 // This is intentionally smaller than MeasurementPoint so large sweeps can
 // be retained in RAM without storing intermediate acquisition values.
@@ -169,7 +184,8 @@ enum LCRPGAGain
   LCR_PGA_GAIN_1,
   LCR_PGA_GAIN_5,
   LCR_PGA_GAIN_25,
-  LCR_PGA_GAIN_101
+  LCR_PGA_GAIN_101,
+  LCR_PGA_GAIN_COUNT
 };
 
 // Measurement configuration.
@@ -182,6 +198,10 @@ struct MeasurementSettings
   uint32_t frequency;           // Test frequency (Hz)
   float feedbackResistance;     // Active TIA feedback resistance Rf (Ohms)
   bool autoRange;               // Automatically select the TIA feedback range
+
+  // Automatically select voltage-path PGA gain. Current PGA remains manually
+  // selected because no current-PGA autoranging algorithm exists yet.
+  bool autoVoltagePga;
 
   // Independently selectable voltage and current measurement-path PGA gains.
   LCRPGAGain voltagePgaGain;
@@ -576,6 +596,8 @@ struct LCRLayout
   // Settings tab
   LCRRect settingsRows[4];
   LCRRect rangeModeButtons[2];
+  // Auto/Manual controls for voltage-PGA selection.
+  LCRRect voltagePgaModeButtons[2];
 
   LCRRect footer;
 
@@ -638,6 +660,10 @@ void calculateSweepDensitySelectorLayout();
 // Calculate button geometry for the Sweep Results plot selector.
 void calculateSweepPlotSelectorLayout();
 
+// Number of frequency anchors used by runtime Open/Short/Load calibration.
+//
+// The frequency table in LCR.ino must contain exactly this many entries.
+constexpr uint8_t LCR_FREQUENCY_CALIBRATION_COUNT = 14;
 
 
 // Measurement backend.
@@ -694,6 +720,75 @@ struct LCRCalibrationPhasors
   LCRPhasor voltage;
 };
 
+// Complex correction that converts one normalized V-PGA measurement into the
+// common voltage-channel reference response at one frequency anchor.
+struct LCRPGACorrection
+{
+  LCRPhasor correction;
+  bool valid;
+};
+
+// Voltage PGA correction mapping between gains for corrections
+enum LCRPGACorrectionPair
+{
+  LCR_PGA_PAIR_1_TO_5,
+  LCR_PGA_PAIR_5_TO_25,
+  LCR_PGA_PAIR_25_TO_101,
+  LCR_PGA_PAIR_COUNT
+};
+
+// Identifies the physical standard being measured during runtime
+// Open/Short/Load calibration.
+//
+// The selected standard also determines which measurement channel provides
+// the stable phase reference during coherent phasor averaging.
+enum LCRCalibrationStandard
+{
+  LCR_CAL_STANDARD_OPEN,
+  LCR_CAL_STANDARD_SHORT,
+  LCR_CAL_STANDARD_LOAD
+};
+
+// Describes the runtime state of one calibration-standard capture.
+//
+// EMPTY means no usable measurement is stored. CAPTURING is displayed while
+// the coherent acquisition is running. VALID means the completed measurement
+// may be used by the Open/Short/Load calibration solver.
+enum LCRCalibrationCaptureState
+{
+  LCR_CAL_CAPTURE_EMPTY,
+  LCR_CAL_CAPTURE_CAPTURING,
+  LCR_CAL_CAPTURE_VALID,
+  LCR_CAL_CAPTURE_ERROR
+};
+
+// Stores one raw Open/Short/Load calibration measurement at a specific
+// frequency anchor.
+//
+// valid is kept per point so an interrupted or failed multi-frequency capture
+// can never be mistaken for a complete calibration-standard dataset.
+struct LCRCalibrationCapturePoint
+{
+  uint32_t frequency;
+  LCRPhasor measurement;
+  bool valid;
+};
+
+// Stores the complete frequency-dependent capture for one physical
+// Open/Short/Load calibration standard.
+//
+// completedPoints provides live UI progress during the relatively long
+// multi-frequency acquisition. The overall state becomes VALID only when
+// every frequency point succeeds.
+struct LCRCalibrationStandardCapture
+{
+  LCRCalibrationCaptureState state;
+  uint8_t completedPoints;
+
+  LCRCalibrationCapturePoint
+    points[LCR_FREQUENCY_CALIBRATION_COUNT];
+};
+
 // Three complex coefficients describing one Open/Short/Load calibration.
 //
 // The measured complex ratio M is related to the actual DUT impedance Z by:
@@ -738,10 +833,9 @@ struct LCRFrequencyCalibration
 // is incompatible with the format expected by that firmware.
 constexpr uint32_t LCR_CALIBRATION_MAGIC = 0x4C435243UL; // "LCRC"
 
-// Version 2 introduces frequency-dependent three-term complex A/B/C
-// calibration coefficients. Version 1 contained no usable payload and must
-// not be interpreted as the new coefficient format.
-constexpr uint16_t LCR_CALIBRATION_VERSION = 2;
+// Version 3 stores the complete runtime LCR instrument calibration:
+// voltage-PGA corrections, three-term O/S/L coefficients, and LOAD value.
+constexpr uint16_t LCR_CALIBRATION_VERSION = 3;
 
 // Header stored at the beginning of the persistent LCR calibration region.
 //
@@ -754,6 +848,22 @@ struct LCRCalibrationHeader
   uint16_t version;
   uint16_t payloadSize;
   uint32_t checksum;
+};
+
+// Complete persistent LCR calibration payload.
+//
+// Only derived calibration data is retained. Raw Open/Short/Load acquisition
+// samples are temporary working data and are not needed for normal operation.
+struct LCRCalibrationPayload
+{
+  float loadResistance;
+
+  LCRPGACorrection
+    pgaPairCorrections[LCR_FREQUENCY_CALIBRATION_COUNT]
+                      [LCR_PGA_PAIR_COUNT];
+
+  LCRFrequencyCalibration
+    runtimeCalibration[LCR_FREQUENCY_CALIBRATION_COUNT];
 };
 
 
