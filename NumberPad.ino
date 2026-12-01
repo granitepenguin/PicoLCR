@@ -312,6 +312,35 @@ float getNumberPadValue()
   return numberPadValue;
 }
 
+// Copy the current NumberPad presentation state without exposing its private
+// editing buffer or configuration to callers.
+void getNumberPadDisplayState(NumberPadDisplayState &state)
+{
+  state.active = numberPadActive;
+
+  snprintf(
+    state.title,
+    sizeof(state.title),
+    "%s",
+    numberPadConfig.title != nullptr ?
+      numberPadConfig.title : ""
+  );
+
+  snprintf(
+    state.units,
+    sizeof(state.units),
+    "%s",
+    numberPadConfig.units != nullptr ?
+      numberPadConfig.units : ""
+  );
+
+  formatNumberPadDisplay(
+    state.value,
+    sizeof(state.value)
+  );
+
+  state.allowDecimal = numberPadConfig.allowDecimal;
+}
 
 // Redraw only the editable value field.
 //

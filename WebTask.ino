@@ -392,58 +392,7 @@ void handle_lcr_touch()
   server.send(200, "text/plain", "OK");
 }
 
-// Keep the large web-page template out of the heap. The page is streamed
-// directly to the client with runtime placeholders substituted as needed.
-static const char webPageTemplate[] = R"=====(
-<!DOCTYPE html>
-<html>
-<head><meta charset="utf-8"><title>Raspberry Pi Pico W Web Oscilloscope</title>
-<style>
-body {
-  background: #fafafa;
-  font-family: Arial, sans-serif;
-}
-
-canvas {
-  display: block;
-  background: #ffe;
-  margin: 0 auto;
-}
-
-/* LCR Measure view. Hidden until an LCR WebSocket message is received. */
-/* LCR virtual front panel. The canvas always uses logical 320x240 pixels. */
-#lcr-ui {
-  display: none;
-  text-align: center;
-  margin: 20px auto;
-}
-
-#lcr-canvas {
-  width: min(960px, 95vw);
-  height: auto;
-  border: 1px solid #404040;
-  background: #000;
-  image-rendering: auto;
-}
-#instrument-nav {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 10px 12px;
-  margin-bottom: 12px;
-  border-bottom: 1px solid #ccc;
-}
-
-#instrument-nav strong {
-  margin-right: 12px;
-}
-
-#instrument-nav button {
-  padding: 6px 16px;
-  cursor: pointer;
-}
-</style>
-<script type="text/javascript">
+static const char webUIScript[] = R"=====(
 var ws = new WebSocket('ws://' + window.location.hostname + ':81/');
 ws.binaryType = 'arraybuffer';
 
@@ -1119,7 +1068,7 @@ function drawLCRSweepSetupCanvas(message) {
   // TIA feedback range.
   //
   ctx.fillText(
-    message.autoRange ? 'Range (Auto)' : 'Range (Manual)',
+    message.autoRange ? 'RRef (Auto)' : 'RRef (Manual)',
     leftX,
     rows[4].y + rows[4].h / 2
   );
@@ -2174,8 +2123,12 @@ function drawLCRSweepPlotSelector(message) {
 }
 
 
-// Draw the Calibration placeholder until calibration controls are implemented.
-function drawLCRCalibrationCanvas() {
+// Mirror the active NumberPad on the LCR browser front panel.
+//
+// NumberPad remains authoritative for editing and validation. This renderer
+// uses the same 320x240 geometry so browser touches can be sent directly
+// through the normal LCR/NumberPad touch path.
+function drawLCRNumberPadCanvas(message) {
   var canvas = document.getElementById('lcr-canvas');
 
   if (!canvas || !canvas.getContext)
@@ -2183,16 +2136,488 @@ function drawLCRCalibrationCanvas() {
 
   var ctx = canvas.getContext('2d');
 
-  const width = 320;
-  const tabsH = 33;
-  const footerH = 28;
-  const contentH = 240 - tabsH - footerH;
+  const renderScale = 3;
+
+  ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+
+  //
+  // Match NumberPad.ino geometry.
+  //
+  const margin = 6;
+
+  const valueX = 6;
+  const valueY = 23;
+  const valueW = 308;
+  const valueH = 31;
+
+  const gridX = 6;
+  const gridY = 60;
+
+  const buttonW = 74;
+  const buttonH = 34;
+  const buttonGap = 4;
+
+  const actionY = 220;
+  const actionW = 152;
+  const actionH = 20;
+
+  const textColor = '#ffffff';
+  const highColor = '#00ffff';
 
   ctx.fillStyle = '#000000';
-  ctx.fillRect(0, tabsH, width, contentH + footerH);
+  ctx.fillRect(0, 0, 320, 240);
 
-  // Redraw common navigation with Calibration selected.
+  //
+  // Title.
+  //
+  ctx.font = '10px monospace';
+  ctx.textBaseline = 'middle';
+  ctx.textAlign = 'center';
+  ctx.fillStyle = textColor;
+
+  ctx.fillText(
+    message.numberPadTitle,
+    160,
+    10
+  );
+
+  //
+  // Editable value field.
+  //
+  ctx.strokeStyle = textColor;
+  ctx.lineWidth = 1;
+
+  ctx.strokeRect(
+    valueX,
+    valueY,
+    valueW,
+    valueH
+  );
+
+  ctx.font = '20px monospace';
+  ctx.fillStyle = highColor;
+  ctx.textAlign = 'center';
+
+  var valueText = message.numberPadValue;
+
+  if (message.numberPadUnits &&
+      message.numberPadUnits.length > 0) {
+    valueText += ' ' + message.numberPadUnits;
+  }
+
+  ctx.fillText(
+    valueText,
+    valueX + valueW / 2,
+    valueY + valueH / 2
+  );
+
+  //
+  // Numeric/editing keypad.
+  //
+  var keys = [
+    [ '7', '8', '9', '<' ],
+    [ '4', '5', '6', 'C' ],
+    [ '1', '2', '3', ''  ],
+    [ '',  '0', '.', ''  ]
+  ];
+
+  ctx.font = '20px monospace';
+
+  for (var row = 0; row < 4; row++) {
+    for (var column = 0; column < 4; column++) {
+      var label = keys[row][column];
+
+      if (label.length === 0)
+        continue;
+
+      if (label === '.' &&
+          !message.numberPadAllowDecimal) {
+        continue;
+      }
+
+      var x =
+        gridX +
+        column * (buttonW + buttonGap);
+
+      var y =
+        gridY +
+        row * (buttonH + buttonGap);
+
+      ctx.strokeStyle = textColor;
+      ctx.fillStyle = textColor;
+
+      ctx.strokeRect(
+        x,
+        y,
+        buttonW,
+        buttonH
+      );
+
+      ctx.textAlign = 'center';
+
+      ctx.fillText(
+        label,
+        x + buttonW / 2,
+        y + buttonH / 2
+      );
+    }
+  }
+
+  //
+  // Cancel.
+  //
+  ctx.strokeStyle = textColor;
+  ctx.fillStyle = textColor;
+
+  ctx.strokeRect(
+    margin,
+    actionY,
+    actionW,
+    actionH
+  );
+
+  ctx.textAlign = 'center';
+
+  ctx.fillText(
+    'Cancel',
+    margin + actionW / 2,
+    actionY + actionH / 2
+  );
+
+  //
+  // OK.
+  //
+  ctx.strokeStyle = highColor;
+  ctx.fillStyle = highColor;
+
+  ctx.strokeRect(
+    162,
+    actionY,
+    actionW,
+    actionH
+  );
+
+  ctx.fillText(
+    'OK',
+    162 + actionW / 2,
+    actionY + actionH / 2
+  );
+
+  ctx.textAlign = 'left';
+}
+
+
+// Draw the LCR Calibration tab using the same geometry and state conventions
+// as the physical TFT front panel.
+function drawLCRCalibrationCanvas(message) {
+  var canvas = document.getElementById('lcr-canvas');
+
+  if (!canvas || !canvas.getContext)
+    return;
+
+  var ctx = canvas.getContext('2d');
+
+  // Render the 320x240 logical front panel at 3x physical resolution,
+  // matching the other LCR browser screens.
+  const renderScale = 3;
+
+  ctx.setTransform(renderScale, 0, 0, renderScale, 0, 0);
+
+  const contentX = 0;
+  const contentY = 33;
+  const calYOffset = 4;
+  const calibrationCount = 14;
+
+  //
+  // Clear everything below the tabs. Save intentionally occupies part of
+  // the generic footer, matching the TFT Calibration layout.
+  //
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(0, contentY, 320, 240 - contentY);
+
   drawLCRHeaderAndTabs(ctx, 2);
+
+  ctx.font = '10px monospace';
+  ctx.textBaseline = 'middle';
+
+  //
+  // Match getLCRCalibrationButton().
+  //
+  var buttons = [
+    {
+      x: contentX + 48,
+      y: contentY + calYOffset + 134,
+      w: 90,
+      h: 25
+    },
+    {
+      x: contentX + 220,
+      y: contentY + calYOffset + 2,
+      w: 92,
+      h: 25
+    },
+    {
+      x: contentX + 220,
+      y: contentY + calYOffset + 59,
+      w: 92,
+      h: 25
+    },
+    {
+      x: contentX + 220,
+      y: contentY + calYOffset + 97,
+      w: 92,
+      h: 25
+    },
+    {
+      x: contentX + 220,
+      y: contentY + calYOffset + 135,
+      w: 92,
+      h: 25
+    },
+    {
+      x: contentX + 8,
+      y: contentY + calYOffset + 178,
+      w: 92,
+      h: 25
+    }
+  ];
+
+  function drawButton(button, label, selected, enabled) {
+    var color;
+
+    if (enabled === false)
+      color = '#808080';
+    else if (selected)
+      color = '#00ffff';
+    else
+      color = '#ffffff';
+
+    ctx.strokeStyle = color;
+    ctx.fillStyle = color;
+    ctx.lineWidth = 1;
+
+    ctx.strokeRect(
+      button.x,
+      button.y,
+      button.w,
+      button.h
+    );
+
+    ctx.textAlign = 'center';
+
+    ctx.fillText(
+      label,
+      button.x + button.w / 2,
+      button.y + button.h / 2
+    );
+
+    // Calibration labels and status fields are left aligned.
+    ctx.textAlign = 'left';
+  }
+
+  function drawCaptureState(x, y, state, progress) {
+    ctx.textAlign = 'left';
+
+    if (state === 1) {
+      ctx.fillStyle = '#00ffff';
+      ctx.fillText(
+        String(progress) + '/' + String(calibrationCount),
+        x,
+        y
+      );
+      return;
+    }
+
+    if (state === 2) {
+      ctx.fillStyle = '#00ff00';
+      ctx.fillText('OK', x, y);
+      return;
+    }
+
+    if (state === 3) {
+      ctx.fillStyle = '#ff0000';
+      ctx.fillText('Error', x, y);
+      return;
+    }
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText('---', x, y);
+  }
+
+  //
+  // Voltage-PGA characterization.
+  //
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'left';
+
+  ctx.fillText(
+    'V-PGA Characterize',
+    contentX + 8,
+    contentY + calYOffset + 15
+  );
+
+  if (message.pgaCharacterizationActive) {
+    ctx.fillStyle = '#00ffff';
+
+    ctx.fillText(
+      String(message.pgaCharacterizationProgress) +
+        '/' + String(calibrationCount),
+      contentX + 142,
+      contentY + calYOffset + 15
+    );
+  }
+  else if (message.pgaCharacterizationValid) {
+    ctx.fillStyle = '#00ff00';
+
+    ctx.fillText(
+      'Ready',
+      contentX + 142,
+      contentY + calYOffset + 15
+    );
+  }
+  else {
+    ctx.fillStyle = '#ffffff';
+
+    ctx.fillText(
+      '---',
+      contentX + 142,
+      contentY + calYOffset + 15
+    );
+  }
+
+  drawButton(
+    buttons[1],
+    message.pgaCharacterizationActive ? 'Cancel' : 'Capture',
+    false,
+    true
+  );
+
+  //
+  // Calibration standards heading.
+  //
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'left';
+
+  ctx.fillText(
+    'Calibration Standards',
+    contentX + 8,
+    contentY + calYOffset + 51
+  );
+
+  //
+  // OPEN.
+  //
+  ctx.fillText(
+    'OPEN',
+    contentX + 8,
+    contentY + calYOffset + 72
+  );
+
+  drawCaptureState(
+    contentX + 145,
+    contentY + calYOffset + 72,
+    message.calibrationOpenState,
+    message.calibrationOpenProgress
+  );
+
+  drawButton(
+    buttons[2],
+    message.calibrationOpenState === 1 ? 'Cancel' : 'Capture',
+    false,
+    message.pgaCharacterizationValid
+  );
+
+  //
+  // SHORT.
+  //
+  ctx.fillStyle = '#ffffff';
+
+  ctx.fillText(
+    'SHORT',
+    contentX + 8,
+    contentY + calYOffset + 110
+  );
+
+  drawCaptureState(
+    contentX + 145,
+    contentY + calYOffset + 110,
+    message.calibrationShortState,
+    message.calibrationShortProgress
+  );
+
+  drawButton(
+    buttons[3],
+    message.calibrationShortState === 1 ? 'Cancel' : 'Capture',
+    false,
+    message.pgaCharacterizationValid
+  );
+
+  //
+  // LOAD and its editable standard value.
+  //
+  ctx.fillStyle = '#ffffff';
+
+  ctx.fillText(
+    'LOAD',
+    contentX + 8,
+    contentY + calYOffset + 148
+  );
+
+  var loadResistance = message.calibrationLoadResistance;
+  var loadText;
+
+  if (loadResistance >= 1000000.0) {
+    loadText =
+      (loadResistance * 1.0e-6).toFixed(3) + ' MOhm';
+  }
+  else if (loadResistance >= 1000.0) {
+    loadText =
+      (loadResistance * 1.0e-3).toFixed(3) + ' kOhm';
+  }
+  else {
+    loadText =
+      loadResistance.toFixed(2) + ' Ohm';
+  }
+
+  ctx.fillStyle = '#00ffff';
+
+  ctx.fillText(
+    loadText,
+    contentX + 48,
+    contentY + calYOffset + 148
+  );
+
+  drawCaptureState(
+    contentX + 145,
+    contentY + calYOffset + 148,
+    message.calibrationLoadState,
+    message.calibrationLoadProgress
+  );
+
+  drawButton(
+    buttons[4],
+    message.calibrationLoadState === 1 ? 'Cancel' : 'Capture',
+    false,
+    message.pgaCharacterizationValid
+  );
+
+  //
+  // Save.
+  //
+  var ready =
+    message.pgaCharacterizationValid &&
+    message.calibrationOpenState === 2 &&
+    message.calibrationShortState === 2 &&
+    message.calibrationLoadState === 2;
+
+  drawButton(
+    buttons[5],
+    message.runtimeCalibrationValid ? 'Saved' : 'Save',
+    message.runtimeCalibrationValid,
+    ready
+  );
+
+  ctx.textAlign = 'left';
 }
 
 
@@ -2217,13 +2642,28 @@ function drawLCRMoreSelector(message) {
     { label: 'Scope', value: 2 }
   ];
 
-  // More is a navigation menu rather than a value selector,
-  // so no entry is highlighted.
+  // Each PGA control is independently enabled according to who currently
+  // owns its gain selection. Current PGA remains manual-only for now.
+  function isMorePresetEnabled(value) {
+    switch (value) {
+      case 0:  // I-Gain
+        return true;
+
+      case 1:  // V-Gain
+        return !message.autoVoltagePga;
+
+      case 2:  // Scope
+        return true;
+    }
+
+    return true;
+  }
+
   drawLCRSelector(
     'More',
     presets,
     -1,
-    null,
+    isMorePresetEnabled,
     'Exit'
   );
 }
@@ -2554,12 +2994,22 @@ function updateLCRUIState(message) {
   }
 
   //
+  // Calibration NumberPad.
+  //
+  if (message.tab === 2 &&
+      message.numberPadActive) {
+
+    drawLCRNumberPadCanvas(message);
+    return;
+  }
+
+  //
   // Normal Calibration display.
   //
   if (message.uiState === 0 &&
       message.tab === 2) {
 
-    drawLCRCalibrationCanvas();
+    drawLCRCalibrationCanvas(message);
     return;
   }
 
@@ -2754,7 +3204,62 @@ ws.onmessage = function(evt) {
   }
   ctx.restore();
 };
-</script>
+)=====";
+
+
+
+// Keep the large web-page template out of the heap. The page is streamed
+// directly to the client with runtime placeholders substituted as needed.
+static const char webPageTemplate[] = R"=====(
+<!DOCTYPE html>
+<html>
+<head><meta charset="utf-8"><title>Raspberry Pi Pico W Web Oscilloscope</title>
+<style>
+body {
+  background: #fafafa;
+  font-family: Arial, sans-serif;
+}
+
+canvas {
+  display: block;
+  background: #ffe;
+  margin: 0 auto;
+}
+
+/* LCR Measure view. Hidden until an LCR WebSocket message is received. */
+/* LCR virtual front panel. The canvas always uses logical 320x240 pixels. */
+#lcr-ui {
+  display: none;
+  text-align: center;
+  margin: 20px auto;
+}
+
+#lcr-canvas {
+  width: min(960px, 95vw);
+  height: auto;
+  border: 1px solid #404040;
+  background: #000;
+  image-rendering: auto;
+}
+#instrument-nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid #ccc;
+}
+
+#instrument-nav strong {
+  margin-right: 12px;
+}
+
+#instrument-nav button {
+  padding: 6px 16px;
+  cursor: pointer;
+}
+</style>
+<script src='/webui.js'></script>
 </head>
 <script type="text/javascript">
 window.addEventListener("load", function () {
@@ -3192,6 +3697,35 @@ String getWebTemplateValue(const String &key)
 }
 
 
+// Stream the large browser UI script directly from its static storage.
+//
+// The JavaScript contains no runtime template substitutions, so it can be
+// sent independently from the much smaller HTML document.
+void sendWebUIScript()
+{
+  constexpr size_t chunkSize = 512;
+  char chunk[chunkSize + 1];
+
+  const char *p = webUIScript;
+
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "application/javascript", "");
+
+  while (*p != '\0') {
+    size_t chunkLength = 0;
+
+    while (*p != '\0' && chunkLength < chunkSize)
+      chunk[chunkLength++] = *p++;
+
+    chunk[chunkLength] = '\0';
+    server.sendContent(chunk);
+  }
+
+  // Terminate the chunked HTTP response.
+  server.sendContent("");
+}
+
+
 // Stream the web page without allocating the complete template in the heap.
 void index_html(void *pvParameters)
 {
@@ -3223,8 +3757,10 @@ void index_html(void *pvParameters)
           char key[32];
           memcpy(key, p + 1, keyLength);
           key[keyLength] = '\0';
+          String value = getWebTemplateValue(String(key));
+          if (value.length() > 0)
+            server.sendContent(value);
 
-          server.sendContent(getWebTemplateValue(String(key)));
           p = end + 1;
           continue;
         }
@@ -3245,6 +3781,7 @@ void index_html(void *pvParameters)
     chunk[chunkLength] = '\0';
     server.sendContent(chunk);
   }
+
 
   // Terminate the chunked HTTP response.
   server.sendContent("");
@@ -3288,7 +3825,9 @@ void setup1() {
   }
 
   server.on("/", handleRoot);
+  server.on("/webui.js", HTTP_GET, sendWebUIScript);
   server.onNotFound(handleNotFound);
+
   server.begin();
   webSocket.begin();
 
@@ -3384,6 +3923,53 @@ bool readLCRWebUIState(LCRWebUIState &snapshot)
   snapshot.sweepStepFrequency = lcrWebUIState.sweepStepFrequency;
   snapshot.sweepPointsPerDecade = lcrWebUIState.sweepPointsPerDecade;
   snapshot.sweepMeasurementCount = lcrWebUIState.sweepMeasurementCount;
+
+  //
+  // Copy Calibration-screen state.
+  //
+
+  snapshot.calibrationLoadResistance = lcrWebUIState.calibrationLoadResistance;
+  snapshot.pgaCharacterizationActive = lcrWebUIState.pgaCharacterizationActive;
+  snapshot.pgaCharacterizationValid = lcrWebUIState.pgaCharacterizationValid;
+  snapshot.pgaCharacterizationProgress = lcrWebUIState.pgaCharacterizationProgress;
+  snapshot.calibrationOpenState = lcrWebUIState.calibrationOpenState;
+  snapshot.calibrationOpenProgress = lcrWebUIState.calibrationOpenProgress;
+  snapshot.calibrationShortState = lcrWebUIState.calibrationShortState;
+  snapshot.calibrationShortProgress = lcrWebUIState.calibrationShortProgress;
+  snapshot.calibrationLoadState = lcrWebUIState.calibrationLoadState;
+  snapshot.calibrationLoadProgress = lcrWebUIState.calibrationLoadProgress;
+  snapshot.runtimeCalibrationValid = lcrWebUIState.runtimeCalibrationValid;
+
+  //
+  // Copy active NumberPad presentation state.
+  //
+
+  snapshot.numberPadActive =
+    lcrWebUIState.numberPadActive;
+
+  for (uint8_t i = 0;
+       i < sizeof(snapshot.numberPadTitle);
+       i++) {
+    snapshot.numberPadTitle[i] =
+      lcrWebUIState.numberPadTitle[i];
+  }
+
+  for (uint8_t i = 0;
+       i < sizeof(snapshot.numberPadUnits);
+       i++) {
+    snapshot.numberPadUnits[i] =
+      lcrWebUIState.numberPadUnits[i];
+  }
+
+  for (uint8_t i = 0;
+       i < sizeof(snapshot.numberPadValue);
+       i++) {
+    snapshot.numberPadValue[i] =
+      lcrWebUIState.numberPadValue[i];
+  }
+
+  snapshot.numberPadAllowDecimal =
+    lcrWebUIState.numberPadAllowDecimal;
 
   // Copy the active Sweep Results quantity selected by Core 0.
   snapshot.sweepPlotType = lcrWebUIState.sweepPlotType;
@@ -3554,7 +4140,7 @@ void sendLCRWebUIState(const LCRWebUIState &state)
 {
   String message;
 
-  message.reserve(384);
+  message.reserve(768);
 
   message += "{\"type\":\"lcr_ui\"";
 
@@ -3615,6 +4201,65 @@ void sendLCRWebUIState(const LCRWebUIState &state)
 
   message += ",\"sweepMeasurementCount\":";
   message += state.sweepMeasurementCount;
+
+  //
+  // Send Calibration-screen state.
+  //
+
+  message += ",\"calibrationLoadResistance\":";
+  message += String(state.calibrationLoadResistance, 3);
+
+  message += ",\"pgaCharacterizationActive\":";
+  message += state.pgaCharacterizationActive ? "true" : "false";
+
+  message += ",\"pgaCharacterizationValid\":";
+  message += state.pgaCharacterizationValid ? "true" : "false";
+
+  message += ",\"pgaCharacterizationProgress\":";
+  message += state.pgaCharacterizationProgress;
+
+  message += ",\"calibrationOpenState\":";
+  message += state.calibrationOpenState;
+
+  message += ",\"calibrationOpenProgress\":";
+  message += state.calibrationOpenProgress;
+
+  message += ",\"calibrationShortState\":";
+  message += state.calibrationShortState;
+
+  message += ",\"calibrationShortProgress\":";
+  message += state.calibrationShortProgress;
+
+  message += ",\"calibrationLoadState\":";
+  message += state.calibrationLoadState;
+
+  message += ",\"calibrationLoadProgress\":";
+  message += state.calibrationLoadProgress;
+
+  message += ",\"runtimeCalibrationValid\":";
+  message += state.runtimeCalibrationValid ? "true" : "false";
+
+  //
+  // Send active NumberPad presentation state.
+  //
+
+  message += ",\"numberPadActive\":";
+  message += state.numberPadActive ? "true" : "false";
+
+  message += ",\"numberPadTitle\":\"";
+  message += state.numberPadTitle;
+  message += "\"";
+
+  message += ",\"numberPadUnits\":\"";
+  message += state.numberPadUnits;
+  message += "\"";
+
+  message += ",\"numberPadValue\":\"";
+  message += state.numberPadValue;
+  message += "\"";
+
+  message += ",\"numberPadAllowDecimal\":";
+  message += state.numberPadAllowDecimal ? "true" : "false";
 
   // Send the active Results quantity so the browser matches the TFT plot.
   message += ",\"sweepPlotType\":";

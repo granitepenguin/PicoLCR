@@ -208,7 +208,12 @@ constexpr int LCR_CAL_EEPROM_START = 256;
 
 // Enable verbose LCR ADC/DMA diagnostics.
 // Set to 1 while debugging acquisition problems; 0 for normal operation.
-#define LCR_CAPTURE_DEBUG 1
+#define LCR_CAPTURE_DEBUG 0
+
+// Enable diagnostic output for the calibration system. This definition is
+// kept in LCR.h because calibration diagnostics are used by both LCR.ino and
+// the primary sketch during startup.
+#define LCR_CALIBRATION_DEBUG 0
 
 // Force a fixed voltage-PGA gain for analog hardware characterization.
 // Set to 0 for normal automatic V-PGA operation.
@@ -217,19 +222,6 @@ constexpr int LCR_CAL_EEPROM_START = 256;
 #if LCR_FORCE_V_PGA
 constexpr LCRPGAGain LCR_FORCED_V_PGA_GAIN = LCR_PGA_GAIN_1;
 #endif
-
-// set LCR measure mode to hold if a FIFO is hit for diagnostics
-#define FIFO_HOLD 0
-
-// Enable application of the instrument's complex calibration correction.
-// With unity calibration data enabled, this remains mathematically
-// transparent and does not alter the measured impedance.
-#define LCR_ENABLE_CALIBRATION 1
-
-// Enable diagnostic output for the calibration system. This definition is
-// kept in LCR.h because calibration diagnostics are used by both LCR.ino and
-// the primary sketch during startup.
-#define LCR_CALIBRATION_DEBUG 1
 
 // Run the one-shot ADC channel-match diagnostic when entering LCR mode.
 // Both ADC measurement inputs must receive the same physical signal.
@@ -242,10 +234,6 @@ constexpr LCRPGAGain LCR_FORCED_V_PGA_GAIN = LCR_PGA_GAIN_1;
 //                            |
 //                            +──────── GP27
 #define LCR_RUN_CHANNEL_MATCH_TEST 0
-
-// Run the one-shot voltage-PGA characterization when entering LCR mode.
-// A DUT must be installed normally for this test.
-#define LCR_RUN_PGA_CHARACTERIZATION_TEST 0
 
 // ====================================================================
 
@@ -508,6 +496,10 @@ volatile LCRWebSweepResult lcrWebSweepResult = {};
 // the LOAD standard.
 float lcrCalibrationLoadResistance = 10000.0f;
 
+// Runtime O/S/L calibration validity is defined with the calibration
+// coefficient storage later in this file.
+extern bool lcrRuntimeCalibrationValid;
+
 // Runtime Open/Short/Load captures begin empty. Each becomes VALID only after
 // its complete coherent acquisition succeeds.
 LCRCalibrationStandardCapture lcrCalibrationOpen = { };
@@ -654,6 +646,77 @@ void publishLCRWebUIState()
     lcrWebUIState.sweepMeasurementCount =
       calculateLogSweepPointCount(lcrSweepSettings);
   }
+
+  //
+  // Publish Calibration-screen state.
+  //
+
+  lcrWebUIState.calibrationLoadResistance =
+    lcrCalibrationLoadResistance;
+
+  lcrWebUIState.pgaCharacterizationActive =
+    lcrPgaCharacterizationActive;
+
+  lcrWebUIState.pgaCharacterizationValid =
+    lcrPgaCharacterizationValid;
+
+  lcrWebUIState.pgaCharacterizationProgress =
+    lcrPgaCharacterizationProgress;
+
+  lcrWebUIState.calibrationOpenState =
+    static_cast<uint8_t>(lcrCalibrationOpen.state);
+
+  lcrWebUIState.calibrationOpenProgress =
+    lcrCalibrationOpen.completedPoints;
+
+  lcrWebUIState.calibrationShortState =
+    static_cast<uint8_t>(lcrCalibrationShort.state);
+
+  lcrWebUIState.calibrationShortProgress =
+    lcrCalibrationShort.completedPoints;
+
+  lcrWebUIState.calibrationLoadState =
+    static_cast<uint8_t>(lcrCalibrationLoad.state);
+
+  lcrWebUIState.calibrationLoadProgress =
+    lcrCalibrationLoad.completedPoints;
+
+  lcrWebUIState.runtimeCalibrationValid =
+    lcrRuntimeCalibrationValid;
+
+  //
+  // Publish active NumberPad presentation state.
+  //
+
+  NumberPadDisplayState numberPadState;
+  getNumberPadDisplayState(numberPadState);
+
+  lcrWebUIState.numberPadActive =
+    numberPadState.active;
+
+  for (uint8_t i = 0;
+       i < sizeof(lcrWebUIState.numberPadTitle);
+       i++) {
+    lcrWebUIState.numberPadTitle[i] =
+      numberPadState.title[i];
+  }
+
+  for (uint8_t i = 0;
+       i < sizeof(lcrWebUIState.numberPadUnits);
+       i++) {
+    lcrWebUIState.numberPadUnits[i] =
+      numberPadState.units[i];
+  }
+
+  for (uint8_t i = 0;
+       i < sizeof(lcrWebUIState.numberPadValue);
+       i++) {
+    lcrWebUIState.numberPadValue[i] =
+      numberPadState.value[i];
+  }
+
+  lcrWebUIState.numberPadAllowDecimal =
+    numberPadState.allowDecimal;
 
   //
   // Publish the completed snapshot last.
@@ -1232,9 +1295,6 @@ LCRRect getLCRCalibrationButton(uint8_t index)
   const LCRRect &c = lcrLayout.content;
   constexpr int16_t CAL_Y_OFFSET = 4;
 
-  constexpr int16_t EDIT_X = 240;
-  constexpr int16_t EDIT_W = 70;
-
   constexpr int16_t CAPTURE_X = 220;
   constexpr int16_t CAPTURE_W = 92;
 
@@ -1245,33 +1305,33 @@ LCRRect getLCRCalibrationButton(uint8_t index)
   int16_t w;
 
   switch (index) {
-    case 0:  // LOAD Value Edit
-      x = c.x + EDIT_X;
-      y = c.y + CAL_Y_OFFSET + 2;
-      w = EDIT_W;
+    case 0:  // LOAD standard resistance value
+      x = c.x + 48;
+      y = c.y + CAL_Y_OFFSET + 134;
+      w = 90;
       break;
 
     case 1:  // V-PGA Characterize Capture
       x = c.x + CAPTURE_X;
-      y = c.y + CAL_Y_OFFSET + 31;
+      y = c.y + CAL_Y_OFFSET + 2;
       w = CAPTURE_W;
       break;
 
     case 2:  // OPEN Capture
       x = c.x + CAPTURE_X;
-      y = c.y + CAL_Y_OFFSET + 78;
+      y = c.y + CAL_Y_OFFSET + 59;
       w = CAPTURE_W;
       break;
 
     case 3:  // SHORT Capture
       x = c.x + CAPTURE_X;
-      y = c.y + CAL_Y_OFFSET + 111;
+      y = c.y + CAL_Y_OFFSET + 97;
       w = CAPTURE_W;
       break;
 
     case 4:  // LOAD Capture
       x = c.x + CAPTURE_X;
-      y = c.y + CAL_Y_OFFSET + 144;
+      y = c.y + CAL_Y_OFFSET + 135;
       w = CAPTURE_W;
       break;
 
@@ -2355,6 +2415,10 @@ bool loadLCRCalibration()
     sizeof(lcrRuntimeCalibration)
   );
 
+  lcrCalibrationOpen = payload.openCapture;
+  lcrCalibrationShort = payload.shortCapture;
+  lcrCalibrationLoad = payload.loadCapture;
+
   lcrPgaCharacterizationValid = true;
   lcrPgaCharacterizationProgress =
     LCR_FREQUENCY_CALIBRATION_COUNT;
@@ -2381,7 +2445,10 @@ bool saveLCRCalibration()
 {
 #ifdef EEPROM_START
   if (!lcrPgaCharacterizationValid ||
-      !lcrRuntimeCalibrationValid) {
+      !lcrRuntimeCalibrationValid ||
+      lcrCalibrationOpen.state != LCR_CAL_CAPTURE_VALID ||
+      lcrCalibrationShort.state != LCR_CAL_CAPTURE_VALID ||
+      lcrCalibrationLoad.state != LCR_CAL_CAPTURE_VALID) {
     return false;
   }
 
@@ -2400,6 +2467,10 @@ bool saveLCRCalibration()
     lcrRuntimeCalibration,
     sizeof(lcrRuntimeCalibration)
   );
+
+  payload.openCapture = lcrCalibrationOpen;
+  payload.shortCapture = lcrCalibrationShort;
+  payload.loadCapture = lcrCalibrationLoad;
 
   LCRCalibrationHeader header = {};
 
@@ -3254,6 +3325,7 @@ bool captureLCRCalibrationStandard(
   // Immediately expose the active capture state and Cancel control before the
   // first potentially lengthy frequency acquisition begins.
   drawLCRCalibration();
+  publishLCRWebUIState();
 
   lcrSettings.voltagePgaGain = LCR_PGA_GAIN_1;
   selectLCRVoltagePGAGain(LCR_PGA_GAIN_1);
@@ -3555,9 +3627,10 @@ bool captureLCRCalibrationStandard(
     // progress indicator.
     capture.completedPoints = pointIndex + 1;
 
-    // Redraw only between complete frequency anchors. Acquisition itself
-    // remains uninterrupted during each 32-capture coherent average.
+    // Redraw and publish only between complete frequency anchors. Acquisition
+    // itself remains uninterrupted during each 32-capture coherent average.
     drawLCRCalibration();
+    publishLCRWebUIState();
 
 #if LCR_CALIBRATION_DEBUG
     Debug.print("LCR calibration ");
@@ -3868,7 +3941,6 @@ MeasurementPoint hardwareMeasurement(const MeasurementSettings &settings)
 
   LCRPhasor rawImpedance = impedance;
 
-#if LCR_ENABLE_CALIBRATION
   int8_t feedbackPreset =
     getLCRFeedbackPresetIndex(feedbackResistance);
 
@@ -3886,7 +3958,6 @@ MeasurementPoint hardwareMeasurement(const MeasurementSettings &settings)
       impedance,
       coefficients
     );
-#endif
 
 #if LCR_CALIBRATION_DEBUG
   Debug.print("LCR CAL raw: |Z|=");
@@ -3995,16 +4066,23 @@ void enterLCRMode()
   Debug.println(
     storedCalibrationLoaded ? "valid" : "not calibrated"
   );
+
+  Debug.print("sizeof LCRCalibrationCapturePoint = ");
+  Debug.println(sizeof(LCRCalibrationCapturePoint));
+
+  Debug.print("sizeof LCRCalibrationStandardCapture = ");
+  Debug.println(sizeof(LCRCalibrationStandardCapture));
+
+  Debug.print("sizeof LCRCalibrationPayload = ");
+  Debug.println(sizeof(LCRCalibrationPayload));
+
+  Debug.print("sizeof LCRCalibrationHeader = ");
+  Debug.println(sizeof(LCRCalibrationHeader));
 #endif
 
 #if LCR_RUN_CHANNEL_MATCH_TEST
   // Characterize relative ADC-channel gain and phase before normal LCR use.
   runLCRChannelMatchTest();
-#endif
-
-#if LCR_RUN_PGA_CHARACTERIZATION_TEST
-  // Characterize V-PGA gain and phase behavior with a normal DUT installed.
-  runLCRPGACharacterizationTest();
 #endif
 
   drawLCRScreen();
@@ -4985,13 +5063,6 @@ bool captureLCRRawTest(uint32_t frequency, LCRCapturePlan &plan)
         plan,
         fifoStatus
       );
-#if FIFO_HOLD 
-      lcrMeasureState = LCR_MEASURE_HOLD;
-
-      Debug.println(
-        "LCR Measure forced to HOLD after ADC capture failure."
-      );
-#endif
 #endif
 
     }
@@ -5443,6 +5514,7 @@ void runLCRPGACharacterizationTest()
   lcrPgaCharacterizationProgress = 0;
 
   drawLCRCalibration();
+  publishLCRWebUIState();
 
   static const LCRPGAGain gains[] = {
     LCR_PGA_GAIN_1,
@@ -5765,9 +5837,10 @@ void runLCRPGACharacterizationTest()
       Debug.println(" deg");
     }
 
-    // Update the Calibration screen after completing this frequency anchor.
+    // Update both Calibration displays after completing this frequency anchor.
     lcrPgaCharacterizationProgress = f + 1;
     drawLCRCalibration();
+    publishLCRWebUIState();
   }
 
   Debug.println();
@@ -6090,6 +6163,7 @@ bool measureLCRHardwareImpedance( uint32_t frequency,
 
       vV = correctedVoltage;
 
+#if LCR_CALIBRATION_DEBUG
       Debug.print("LCR V-PGA correction: ");
       Debug.print(getLCRPGAGainLabel(lcrSettings.voltagePgaGain));
       Debug.print("  f=");
@@ -6102,6 +6176,7 @@ bool measureLCRHardwareImpedance( uint32_t frequency,
       Debug.print(phaseLCRPhasor(voltageBeforeCorrection), 3);
       Debug.print("  after=");
       Debug.println(phaseLCRPhasor(vV), 3);
+#endif
     }
   }
 
@@ -9629,16 +9704,30 @@ void drawLCRMoreSelector()
 
   // Show the active PGA gains directly in the More menu so their current
   // settings are visible without opening either gain selector.
-  snprintf(currentLabel, sizeof(currentLabel), "I-Gain: %.0fx",
-           getLCRPGAGainValue(lcrSettings.currentPgaGain));
+  snprintf(
+    currentLabel,
+    sizeof(currentLabel),
+    "I-Gain: %s",
+    getLCRPGAGainLabel(lcrSettings.currentPgaGain)
+  );
 
-  snprintf(voltageLabel, sizeof(voltageLabel), "V-Gain: %.0fx",
-           getLCRPGAGainValue(lcrSettings.voltagePgaGain));
+  snprintf(
+    voltageLabel,
+    sizeof(voltageLabel),
+    "V-Gain: %s",
+    getLCRPGAGainLabel(lcrSettings.voltagePgaGain)
+  );
+
+  // Each PGA control is independently enabled according to who currently
+  // owns its gain selection. Current PGA remains manual-only for now.
+  bool currentPgaEditable = true;
+  bool voltagePgaEditable = !lcrSettings.autoVoltagePga;
 
   drawLCRSelectorButton(
     lcrLayout.morePresets[0],
     currentLabel,
-    false
+    false,
+    currentPgaEditable
   );
 
   // Automatic V-PGA owns the voltage gain when enabled. The current
@@ -9647,7 +9736,7 @@ void drawLCRMoreSelector()
     lcrLayout.morePresets[1],
     voltageLabel,
     false,
-    !lcrSettings.autoVoltagePga
+    voltagePgaEditable
   );
 
   drawLCRSelectorButton(
@@ -9902,11 +9991,114 @@ void drawLCRCalibration()
   display.setTextColor(TXTCOLOR, BGCOLOR);
 
   //
-  // LOAD standard configuration
+  // Voltage-PGA characterization
   //
 
-  display.setCursor(content.x + 8, content.y + CAL_Y_OFFSET + 10);
-  display.print("LOAD Value");
+  display.setCursor(
+    content.x + 8,
+    content.y + CAL_Y_OFFSET + 11
+  );
+  display.print("V-PGA Characterize");
+
+  display.setCursor(
+    content.x + 142,
+    content.y + CAL_Y_OFFSET + 11
+  );
+
+  if (lcrPgaCharacterizationActive) {
+    display.setTextColor(HIGHCOLOR, BGCOLOR);
+    display.print(lcrPgaCharacterizationProgress);
+    display.print("/");
+    display.print(LCR_FREQUENCY_CALIBRATION_COUNT);
+  }
+  else if (lcrPgaCharacterizationValid) {
+    display.setTextColor(TFT_GREEN, BGCOLOR);
+    display.print("Ready");
+  }
+  else {
+    display.setTextColor(TXTCOLOR, BGCOLOR);
+    display.print("---");
+  }
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(1),
+    lcrPgaCharacterizationActive ? "Cancel" : "Capture",
+    false
+  );
+
+  //
+  // Calibration-standard captures
+  //
+
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+  display.setCursor(
+    content.x + 8,
+    content.y + CAL_Y_OFFSET + 47
+  );
+  display.print("Calibration Standards");
+
+  //
+  // OPEN
+  //
+
+  display.setCursor(
+    content.x + 8,
+    content.y + CAL_Y_OFFSET + 68
+  );
+  display.print("OPEN");
+
+  drawLCRCalibrationCaptureState(
+    content.x + 145,
+    content.y + CAL_Y_OFFSET + 68,
+    lcrCalibrationOpen
+  );
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(2),
+    lcrCalibrationOpen.state == LCR_CAL_CAPTURE_CAPTURING ?
+      "Cancel" : "Capture",
+    false,
+    lcrPgaCharacterizationValid
+  );
+
+  //
+  // SHORT
+  //
+
+  display.setCursor(
+    content.x + 8,
+    content.y + CAL_Y_OFFSET + 106
+  );
+  display.print("SHORT");
+
+  drawLCRCalibrationCaptureState(
+    content.x + 145,
+    content.y + CAL_Y_OFFSET + 106,
+    lcrCalibrationShort
+  );
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(3),
+    lcrCalibrationShort.state == LCR_CAL_CAPTURE_CAPTURING ?
+      "Cancel" : "Capture",
+    false,
+    lcrPgaCharacterizationValid
+  );
+
+  //
+  // LOAD
+  //
+
+  display.setCursor(
+    content.x + 8,
+    content.y + CAL_Y_OFFSET + 144
+  );
+  display.print("LOAD");
+
+  //
+  // The known LOAD resistance is displayed directly on the LOAD standard
+  // row. Touching the value opens the existing LOAD-value editor.
+  //
 
   LCRFormattedValue formatted;
 
@@ -9936,99 +10128,17 @@ void drawLCRCalibration()
   }
 
   display.setTextColor(HIGHCOLOR, BGCOLOR);
-  display.setCursor(content.x + 82, content.y + CAL_Y_OFFSET + 10);
+  display.setCursor(
+    content.x + 48,
+    content.y + CAL_Y_OFFSET + 144
+  );
   display.print(formatted.value);
   display.print(" ");
   display.print(formatted.unit);
 
-  drawLCRSelectorButton(
-    getLCRCalibrationButton(0),
-    "Edit",
-    false
-  );
-
-  //
-  // Voltage-PGA characterization
-  //
-
-  display.setTextColor(TXTCOLOR, BGCOLOR);
-  display.setCursor(content.x + 8, content.y + CAL_Y_OFFSET + 39);
-  display.print("V-PGA Characterize");
-
-  display.setCursor(content.x + 142, content.y + CAL_Y_OFFSET + 39);
-
-  if (lcrPgaCharacterizationActive) {
-    display.setTextColor(HIGHCOLOR, BGCOLOR);
-    display.print(lcrPgaCharacterizationProgress);
-    display.print("/");
-    display.print(LCR_FREQUENCY_CALIBRATION_COUNT);
-  }
-  else if (lcrPgaCharacterizationValid) {
-    display.setTextColor(TFT_GREEN, BGCOLOR);
-    display.print("Ready");
-  }
-  else {
-    display.setTextColor(TXTCOLOR, BGCOLOR);
-    display.print("---");
-  }
-
-  drawLCRSelectorButton(
-    getLCRCalibrationButton(1),
-    lcrPgaCharacterizationActive ? "Cancel" : "Capture",
-    false
-  );
-
-  //
-  // Calibration-standard captures
-  //
-
-  display.setTextColor(TXTCOLOR, BGCOLOR);
-  display.setCursor(content.x + 8, content.y + CAL_Y_OFFSET + 68);
-  display.print("Calibration Standards");
-
-  // OPEN
-  display.setCursor(content.x + 8, content.y + CAL_Y_OFFSET + 86);
-  display.print("OPEN");
-
   drawLCRCalibrationCaptureState(
-    content.x + 58,
-    content.y + CAL_Y_OFFSET + 86,
-    lcrCalibrationOpen
-  );
-
-  drawLCRSelectorButton(
-    getLCRCalibrationButton(2),
-    lcrCalibrationOpen.state == LCR_CAL_CAPTURE_CAPTURING ?
-      "Cancel" : "Capture",
-    false,
-    lcrPgaCharacterizationValid
-  );
-
-  // SHORT
-  display.setCursor(content.x + 8, content.y + CAL_Y_OFFSET + 119);
-  display.print("SHORT");
-
-  drawLCRCalibrationCaptureState(
-    content.x + 58,
-    content.y + CAL_Y_OFFSET + 119,
-    lcrCalibrationShort
-  );
-
-  drawLCRSelectorButton(
-    getLCRCalibrationButton(3),
-    lcrCalibrationShort.state == LCR_CAL_CAPTURE_CAPTURING ?
-      "Cancel" : "Capture",
-    false,
-    lcrPgaCharacterizationValid
-  );
-
-  // LOAD
-  display.setCursor(content.x + 8, content.y + CAL_Y_OFFSET + 152);
-  display.print("LOAD");
-
-  drawLCRCalibrationCaptureState(
-    content.x + 58,
-    content.y + CAL_Y_OFFSET + 152,
+    content.x + 145,
+    content.y + CAL_Y_OFFSET + 144,
     lcrCalibrationLoad
   );
 

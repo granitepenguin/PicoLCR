@@ -441,6 +441,44 @@ struct LCRWebUIState
   uint16_t sweepPointsPerDecade;
   uint32_t sweepMeasurementCount;
 
+  //
+  // Calibration-screen state.
+  //
+
+  // User-entered resistance of the physical LOAD calibration standard.
+  float calibrationLoadResistance;
+
+  // Voltage-PGA characterization status and completed frequency anchors.
+  bool pgaCharacterizationActive;
+  bool pgaCharacterizationValid;
+  uint8_t pgaCharacterizationProgress;
+
+  // Open/Short/Load capture state and completed frequency anchors.
+  uint8_t calibrationOpenState;
+  uint8_t calibrationOpenProgress;
+
+  uint8_t calibrationShortState;
+  uint8_t calibrationShortProgress;
+
+  uint8_t calibrationLoadState;
+  uint8_t calibrationLoadProgress;
+
+  // True when calculated O/S/L coefficients are available for measurement.
+  bool runtimeCalibrationValid;
+
+  //
+  // Active NumberPad presentation state.
+  //
+  // The NumberPad remains authoritative for editing and validation. These
+  // fields only allow the browser to mirror its current display.
+  bool numberPadActive;
+
+  char numberPadTitle[32];
+  char numberPadUnits[16];
+  char numberPadValue[32];
+
+  bool numberPadAllowDecimal;
+
   // Identifies the quantity currently selected for the Sweep Results plot.
   uint8_t sweepPlotType;
 
@@ -839,7 +877,7 @@ constexpr uint32_t LCR_CALIBRATION_MAGIC = 0x4C435243UL; // "LCRC"
 
 // Version 3 stores the complete runtime LCR instrument calibration:
 // voltage-PGA corrections, three-term O/S/L coefficients, and LOAD value.
-constexpr uint16_t LCR_CALIBRATION_VERSION = 3;
+constexpr uint16_t LCR_CALIBRATION_VERSION = 4;
 
 // Header stored at the beginning of the persistent LCR calibration region.
 //
@@ -856,8 +894,9 @@ struct LCRCalibrationHeader
 
 // Complete persistent LCR calibration payload.
 //
-// Only derived calibration data is retained. Raw Open/Short/Load acquisition
-// samples are temporary working data and are not needed for normal operation.
+// In addition to the derived PGA and O/S/L calibration, retain the raw
+// Open/Short/Load captures so any individual standard can be recaptured and
+// the calibration recalculated without repeating the other standards.
 struct LCRCalibrationPayload
 {
   float loadResistance;
@@ -868,8 +907,11 @@ struct LCRCalibrationPayload
 
   LCRFrequencyCalibration
     runtimeCalibration[LCR_FREQUENCY_CALIBRATION_COUNT];
-};
 
+  LCRCalibrationStandardCapture openCapture;
+  LCRCalibrationStandardCapture shortCapture;
+  LCRCalibrationStandardCapture loadCapture;
+};
 
 //
 // Public API

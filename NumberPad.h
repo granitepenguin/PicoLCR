@@ -36,6 +36,21 @@ struct NumberPadConfig
   bool useDigitGrouping;
 };
 
+// Read-only display state for mirroring the active NumberPad on another UI.
+//
+// Editing remains owned entirely by NumberPad. Consumers use this structure
+// only to reproduce the current display and must send input through the
+// normal NumberPad touch handler.
+struct NumberPadDisplayState
+{
+  bool active;
+
+  char title[32];
+  char units[16];
+  char value[32];
+
+  bool allowDecimal;
+};
 
 // Open the number pad using the supplied configuration.
 //
@@ -62,6 +77,8 @@ NumberPadResult handleNumberPadTouch(uint16_t x, uint16_t y);
 // Return the current result state.
 NumberPadResult getNumberPadResult();
 
+// Copy the current NumberPad display state for an external UI.
+void getNumberPadDisplayState(NumberPadDisplayState &state);
 
 // Return the accepted numeric value.
 //
