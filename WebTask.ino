@@ -24,14 +24,14 @@ WebServer server(80);
 WebSocketsServer webSocket = WebSocketsServer(81);
 
 // WiFi information
-// #define WIFI_ACCESS_POINT
+//#define WIFI_ACCESS_POINT
 #ifndef WIFI_ACCESS_POINT
 const char* ssid = "your_ssid";
 const char* pass = "your_password";
 #else
-const char* apssid = "RPPICOOSCILLO";
+const char* apssid = "picolcr";
 const char* password = "12345678";
-const IPAddress ip(192, 168, 69, 69);
+const IPAddress ip(192, 168, 11, 11);
 const IPAddress subnet(255, 255, 255, 0);
 #endif
 
@@ -2314,80 +2314,127 @@ function drawLCRSettingsCanvas(message) {
   //
   var rowH = Math.floor(content.h / 4);
 
-  var row = {
-    x: content.x,
-    y: content.y,
-    w: content.w,
-    h: rowH
-  };
+  var rows = [];
 
-  var buttonX = row.x + Math.floor(row.w / 2);
-  var buttonW = Math.floor(row.w / 4);
+  for (var i = 0; i < 4; i++) {
+    rows.push({
+      x: content.x,
+      y: content.y + i * rowH,
+      w: content.w,
+      h: rowH
+    });
+  }
 
-  var buttons = [
-    {
-      x: buttonX,
-      y: row.y,
-      w: buttonW,
-      h: row.h,
-      label: 'Auto',
-      selected: message.autoRange
-    },
-    {
-      x: buttonX + buttonW,
-      y: row.y,
-      w: buttonW,
-      h: row.h,
-      label: 'Manual',
-      selected: !message.autoRange
-    }
-  ];
+  var buttonX = content.x + Math.floor(content.w / 2);
+  var buttonW = Math.floor(content.w / 4);
 
   ctx.font = '14px monospace';
   ctx.textBaseline = 'middle';
 
   //
-  // Range Mode label.
+  // Draw one Auto / Manual settings row using the same geometry and
+  // selected-state treatment as the TFT.
   //
+  function drawModeRow(row, label, automatic) {
+    ctx.fillStyle = '#ffffff';
+    ctx.textAlign = 'left';
+
+    ctx.fillText(
+      label,
+      row.x + 8,
+      row.y + row.h / 2
+    );
+
+    var buttons = [
+      {
+        x: buttonX,
+        y: row.y,
+        w: buttonW,
+        h: row.h,
+        label: 'Auto',
+        selected: automatic
+      },
+      {
+        x: buttonX + buttonW,
+        y: row.y,
+        w: buttonW,
+        h: row.h,
+        label: 'Manual',
+        selected: !automatic
+      }
+    ];
+
+    for (var i = 0; i < buttons.length; i++) {
+      var button = buttons[i];
+
+      ctx.fillStyle =
+        button.selected ? '#00ffff' : '#ffffff';
+
+      ctx.strokeStyle = '#00ffff';
+      ctx.lineWidth = 1;
+
+      if (button.selected) {
+        ctx.strokeRect(
+          button.x,
+          button.y + 4,
+          button.w,
+          button.h - 8
+        );
+      }
+
+      ctx.textAlign = 'center';
+
+      ctx.fillText(
+        button.label,
+        button.x + button.w / 2,
+        button.y + button.h / 2
+      );
+    }
+  }
+
+  //
+  // RRef selection mode.
+  //
+  drawModeRow(
+    rows[0],
+    'RRef Select Mode',
+    message.autoRange
+  );
+
+  //
+  // Voltage-PGA selection mode.
+  //
+  drawModeRow(
+    rows[1],
+    'V-PGA Select Mode',
+    message.autoVoltagePga
+  );
+
+  //
+  // Current-PGA selection mode.
+  //
+  // Current PGA does not currently have an automatic-selection algorithm,
+  // so match the TFT by displaying Manual as informational state only.
+  //
+  var currentRow = rows[2];
+
   ctx.fillStyle = '#ffffff';
   ctx.textAlign = 'left';
 
   ctx.fillText(
-    'RRef Select Mode',
-    row.x + 8,
-    row.y + row.h / 2
+    'I-PGA Select Mode',
+    currentRow.x + 8,
+    currentRow.y + currentRow.h / 2
   );
 
-  //
-  // Auto / Manual controls.
-  // Only the currently selected option receives the cyan outline.
-  //
-  for (var i = 0; i < buttons.length; i++) {
-    var button = buttons[i];
+  ctx.fillStyle = '#00ffff';
+  ctx.textAlign = 'right';
 
-    ctx.fillStyle =
-      button.selected ? '#00ffff' : '#ffffff';
-
-    ctx.strokeStyle = '#00ffff';
-    ctx.lineWidth = 1;
-
-    if (button.selected) {
-      ctx.strokeRect(
-        button.x,
-        button.y + 4,
-        button.w,
-        button.h - 8
-      );
-    }
-
-    ctx.textAlign = 'center';
-
-    ctx.fillText(
-      button.label,
-      button.x + button.w / 2,
-      button.y + button.h / 2
-    );
-  }
+  ctx.fillText(
+    'Manual',
+    currentRow.x + currentRow.w - 8,
+    currentRow.y + currentRow.h / 2
+  );
 
   ctx.textAlign = 'left';
 }
@@ -3327,11 +3374,10 @@ bool readLCRWebUIState(LCRWebUIState &snapshot)
   snapshot.measureFrequency = lcrWebUIState.measureFrequency;
   snapshot.feedbackResistance = lcrWebUIState.feedbackResistance;
   snapshot.autoRange = lcrWebUIState.autoRange;
-
   snapshot.voltagePgaGain = lcrWebUIState.voltagePgaGain;
   snapshot.currentPgaGain = lcrWebUIState.currentPgaGain;
+  snapshot.autoVoltagePga = lcrWebUIState.autoVoltagePga;
   snapshot.pgaTarget = lcrWebUIState.pgaTarget;
-
   snapshot.sweepStartFrequency = lcrWebUIState.sweepStartFrequency;
   snapshot.sweepStopFrequency = lcrWebUIState.sweepStopFrequency;
   snapshot.sweepMode = lcrWebUIState.sweepMode;
@@ -3545,6 +3591,9 @@ void sendLCRWebUIState(const LCRWebUIState &state)
 
   message += ",\"currentPgaGain\":";
   message += state.currentPgaGain;
+
+  message += ",\"autoVoltagePga\":";
+  message += state.autoVoltagePga ? "true" : "false";
 
   message += ",\"pgaTarget\":";
   message += state.pgaTarget;

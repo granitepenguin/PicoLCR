@@ -426,6 +426,10 @@ struct LCRWebUIState
   uint8_t voltagePgaGain;
   uint8_t currentPgaGain;
 
+  // True when the voltage PGA is automatically selected.
+  // Current PGA remains manual-only.
+  bool autoVoltagePga;
+
   // Identifies which PGA is being edited by the shared PGA selector.
   uint8_t pgaTarget;
 

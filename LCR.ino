@@ -627,6 +627,10 @@ void publishLCRWebUIState()
   lcrWebUIState.currentPgaGain =
     static_cast<uint8_t>(lcrSettings.currentPgaGain);
 
+  // Publish whether voltage-PGA selection is automatic or manual.
+  lcrWebUIState.autoVoltagePga =
+    lcrSettings.autoVoltagePga;
+
   lcrWebUIState.pgaTarget =
     static_cast<uint8_t>(lcrPGATarget);
 
@@ -7894,12 +7898,14 @@ void handleLCRSettingsTouch(uint16_t x, uint16_t y)
   if (pointInLCRRect(x, y, lcrLayout.rangeModeButtons[0])) {
     lcrSettings.autoRange = true;
     drawLCRSettings();
+    publishLCRWebUIState();
     return;
   }
 
   if (pointInLCRRect(x, y, lcrLayout.rangeModeButtons[1])) {
     lcrSettings.autoRange = false;
     drawLCRSettings();
+    publishLCRWebUIState();
     return;
   }
 
@@ -7910,12 +7916,14 @@ void handleLCRSettingsTouch(uint16_t x, uint16_t y)
   if (pointInLCRRect(x, y, lcrLayout.voltagePgaModeButtons[0])) {
     lcrSettings.autoVoltagePga = true;
     drawLCRSettings();
+    publishLCRWebUIState();
     return;
   }
 
   if (pointInLCRRect(x, y, lcrLayout.voltagePgaModeButtons[1])) {
     lcrSettings.autoVoltagePga = false;
     drawLCRSettings();
+    publishLCRWebUIState();
     return;
   }
 }
