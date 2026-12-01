@@ -254,6 +254,14 @@ void CheckTouch() {
   }
   lastPressed = true;
 
+  // Give the reusable NumberPad exclusive ownership of touchscreen input
+  // while it is active. This prevents one keypad press from also reaching
+  // the controls on the instrument screen underneath it.
+  if (numberPadIsActive()) {
+    handleNumberPadTouch(x, y);
+    return;
+  }
+
   if (y < 20) {
     if (x < 60) {             // CH1 mode
       if (ch0_mode == MODE_ON) {

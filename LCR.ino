@@ -97,6 +97,15 @@ constexpr float LCR_V_AUTORANGE_LOW = 100.0f;
 // indistinguishable from an open circuit.
 constexpr float LCR_OL_CURRENT_MIN = 10.0f;
 
+// Minimum raw phasor amplitude accepted when a calibration operation requires
+// meaningful information from the corresponding ADC channel.
+//
+// These are intentionally lower than the preferred autoranging targets.
+// Calibration may average many captures, but signals below these limits are
+// too close to the ADC/noise floor to contribute trustworthy phase data.
+constexpr float LCR_CAL_CURRENT_MIN = 5.0f;
+constexpr float LCR_CAL_VOLTAGE_MIN = 5.0f;
+
 // Minimum raw ADC distance from either rail considered safe for increasing
 // analog gain. Hard saturation remains 0/4095; this margin prevents the
 // autoranger from deliberately operating immediately adjacent to a rail.
@@ -104,13 +113,13 @@ constexpr uint16_t LCR_ADC_HEADROOM_COUNTS = 200;
 
 // Number of voltage-PGA gain states available to automatic gain selection.
 //
-// Rev C has a persistent ~343 mV DC level at the voltage-PGA input. With
-// +/-3.5 V analog supplies, 25x and 101x cannot maintain their required DC
-// output operating point and rail the voltage-PGA amplifier. Therefore only
-// the 1x and 5x states are currently usable for automatic measurements.
+// All four V-PGA ranges may be used. Autoranging evaluates the actual ADC
+// amplitude and rail headroom at each measurement point, stepping down when
+// the selected gain has insufficient headroom and stepping up when additional
+// gain is useful.
 //
-// This remains configurable so later hardware with different biasing or
-// additional headroom can enable more gain states.
+// PGA characterization supplies the frequency-dependent complex correction
+// needed to normalize measurements made with different voltage-PGA gains.
 constexpr uint8_t LCR_V_PGA_AUTORANGE_GAIN_COUNT = 4;
 
 // Component classification threshold used by both Measure and Sweep results.
@@ -182,6 +191,14 @@ const FeedbackPreset feedbackPresets[] = {
 constexpr uint8_t FEEDBACK_PRESET_COUNT =
   sizeof(feedbackPresets) / sizeof(feedbackPresets[0]);
 
+// LCR instrument calibration occupies a dedicated EEPROM region separate
+// from normal user settings. The legacy Scope/settings block begins at
+// EEPROM_START and currently occupies addresses 0-27.
+//
+// Keeping calibration separate prevents ordinary settings changes or resets
+// from modifying instrument-specific calibration data.
+constexpr int LCR_CAL_EEPROM_START = 256;
+
 // ====================================================================
 
 
@@ -191,22 +208,32 @@ constexpr uint8_t FEEDBACK_PRESET_COUNT =
 
 // Enable verbose LCR ADC/DMA diagnostics.
 // Set to 1 while debugging acquisition problems; 0 for normal operation.
-#define LCR_CAPTURE_DEBUG 1
+#define LCR_CAPTURE_DEBUG 0
+
+// Enable diagnostic output for the calibration system. This definition is
+// kept in LCR.h because calibration diagnostics are used by both LCR.ino and
+// the primary sketch during startup.
+#define LCR_CALIBRATION_DEBUG 0
 
 // Force a fixed voltage-PGA gain for analog hardware characterization.
 // Set to 0 for normal automatic V-PGA operation.
 #define LCR_FORCE_V_PGA 0
 
-// set LCR measure mode to hold if a FIFO is hit for diagnostics
-#define FIFO_HOLD 0
+#if LCR_FORCE_V_PGA
+constexpr LCRPGAGain LCR_FORCED_V_PGA_GAIN = LCR_PGA_GAIN_1;
+#endif
 
 // Run the one-shot ADC channel-match diagnostic when entering LCR mode.
 // Both ADC measurement inputs must receive the same physical signal.
+// To do this, it requires physically rewiring as below
+// 
+// normal OPA/current path ──X── GP26
+// normal OPA/voltage path ──X── GP27
+// 
+// AD9833 OUT ─────────────── GP26
+//                            |
+//                            +──────── GP27
 #define LCR_RUN_CHANNEL_MATCH_TEST 0
-
-#if LCR_FORCE_V_PGA
-constexpr LCRPGAGain LCR_FORCED_V_PGA_GAIN = LCR_PGA_GAIN_101;
-#endif
 
 // ====================================================================
 
@@ -290,6 +317,16 @@ constexpr int PHASE_Y = 80;
 constexpr int R_Y     = 100;
 constexpr int X_Y     = 120;
 
+// Prevent PGA correction from being applied while the correction table itself
+// is being characterized.
+bool lcrPgaCharacterizationActive = false;
+
+// True after the complete voltage-PGA characterization has successfully
+// generated the correction table used by runtime measurement and O/S/L.
+bool lcrPgaCharacterizationValid = false;
+
+// Number of frequency anchors completed by the active V-PGA characterization.
+uint8_t lcrPgaCharacterizationProgress = 0;
 
 //
 // LCR UI layout tuning
@@ -398,6 +435,7 @@ MeasurementSettings lcrSettings = {
   LCR_DEFAULT_MEASURE_FREQUENCY_HZ,
   LCR_DEFAULT_FEEDBACK_RESISTANCE_OHMS,
   LCR_DEFAULT_AUTORANGE,
+  true,            // Automatically select Voltage PGA gain
   LCR_PGA_GAIN_1,  // Voltage PGA gain
   LCR_PGA_GAIN_1   // Current PGA gain
 };
@@ -450,6 +488,69 @@ volatile LCRWebSweepProgress lcrWebSweepProgress = {};
 
 // Holds the latest completed Sweep point published for Core 1.
 volatile LCRWebSweepResult lcrWebSweepResult = {};
+
+// Actual resistance of the user's LOAD calibration standard in ohms.
+//
+// This value is entered at runtime rather than assuming a nominal 10 kOhm
+// standard. The calibration solver will use this as the known impedance of
+// the LOAD standard.
+float lcrCalibrationLoadResistance = 10000.0f;
+
+// Runtime O/S/L calibration validity is defined with the calibration
+// coefficient storage later in this file.
+extern bool lcrRuntimeCalibrationValid;
+
+// Runtime Open/Short/Load captures begin empty. Each becomes VALID only after
+// its complete coherent acquisition succeeds.
+LCRCalibrationStandardCapture lcrCalibrationOpen = { };
+
+LCRCalibrationStandardCapture lcrCalibrationShort = { };
+
+LCRCalibrationStandardCapture lcrCalibrationLoad = { };
+
+// Feedback range used for runtime calibration.
+//
+// Begin with the 10 kOhm range used during development characterization.
+// This is runtime state rather than a compile-time diagnostic selection.
+int8_t lcrCalibrationFeedbackPreset = 2;
+
+// True while the Calibration tab is using NumberPad to edit the LOAD
+// standard. This distinguishes NumberPad completion from normal Cal-tab use.
+bool lcrCalibrationEditingLoad = false;
+
+// Frequency-dependent complex corrections for each V-PGA gain.
+//
+// Gain 1x is the base reference. Higher gains are characterized against an
+// overlapping lower-gain measurement of the same DUT.
+LCRPGACorrection lcrVoltagePgaCorrection
+  [LCR_FREQUENCY_CALIBRATION_COUNT][LCR_PGA_GAIN_COUNT];
+
+// Stores the frequency-dependent complex correction between each pair of
+// adjacent V-PGA gains. Characterization populates an entry only when both
+// gains produce usable measurements at that frequency anchor.
+LCRPGACorrection lcrVoltagePgaPairCorrection
+  [LCR_FREQUENCY_CALIBRATION_COUNT][LCR_PGA_PAIR_COUNT];
+
+// Open the reusable NumberPad to edit the LOAD calibration resistance.
+//
+// A fresh configuration is constructed from the current LOAD value so
+// Cancel preserves that value while OK can replace it.
+void openLCRCalibrationLoadEditor()
+{
+  NumberPadConfig config = {
+    "LOAD Resistance",
+    "Ohm",
+    lcrCalibrationLoadResistance,
+    1.0f,
+    10000000.0f,
+    2,
+    true,
+    true
+  };
+
+  lcrCalibrationEditingLoad = true;
+  openNumberPad(config);
+}
 
 // Publish one completed LCR measurement for the web interface.
 //
@@ -518,6 +619,10 @@ void publishLCRWebUIState()
   lcrWebUIState.currentPgaGain =
     static_cast<uint8_t>(lcrSettings.currentPgaGain);
 
+  // Publish whether voltage-PGA selection is automatic or manual.
+  lcrWebUIState.autoVoltagePga =
+    lcrSettings.autoVoltagePga;
+
   lcrWebUIState.pgaTarget =
     static_cast<uint8_t>(lcrPGATarget);
 
@@ -541,6 +646,77 @@ void publishLCRWebUIState()
     lcrWebUIState.sweepMeasurementCount =
       calculateLogSweepPointCount(lcrSweepSettings);
   }
+
+  //
+  // Publish Calibration-screen state.
+  //
+
+  lcrWebUIState.calibrationLoadResistance =
+    lcrCalibrationLoadResistance;
+
+  lcrWebUIState.pgaCharacterizationActive =
+    lcrPgaCharacterizationActive;
+
+  lcrWebUIState.pgaCharacterizationValid =
+    lcrPgaCharacterizationValid;
+
+  lcrWebUIState.pgaCharacterizationProgress =
+    lcrPgaCharacterizationProgress;
+
+  lcrWebUIState.calibrationOpenState =
+    static_cast<uint8_t>(lcrCalibrationOpen.state);
+
+  lcrWebUIState.calibrationOpenProgress =
+    lcrCalibrationOpen.completedPoints;
+
+  lcrWebUIState.calibrationShortState =
+    static_cast<uint8_t>(lcrCalibrationShort.state);
+
+  lcrWebUIState.calibrationShortProgress =
+    lcrCalibrationShort.completedPoints;
+
+  lcrWebUIState.calibrationLoadState =
+    static_cast<uint8_t>(lcrCalibrationLoad.state);
+
+  lcrWebUIState.calibrationLoadProgress =
+    lcrCalibrationLoad.completedPoints;
+
+  lcrWebUIState.runtimeCalibrationValid =
+    lcrRuntimeCalibrationValid;
+
+  //
+  // Publish active NumberPad presentation state.
+  //
+
+  NumberPadDisplayState numberPadState;
+  getNumberPadDisplayState(numberPadState);
+
+  lcrWebUIState.numberPadActive =
+    numberPadState.active;
+
+  for (uint8_t i = 0;
+       i < sizeof(lcrWebUIState.numberPadTitle);
+       i++) {
+    lcrWebUIState.numberPadTitle[i] =
+      numberPadState.title[i];
+  }
+
+  for (uint8_t i = 0;
+       i < sizeof(lcrWebUIState.numberPadUnits);
+       i++) {
+    lcrWebUIState.numberPadUnits[i] =
+      numberPadState.units[i];
+  }
+
+  for (uint8_t i = 0;
+       i < sizeof(lcrWebUIState.numberPadValue);
+       i++) {
+    lcrWebUIState.numberPadValue[i] =
+      numberPadState.value[i];
+  }
+
+  lcrWebUIState.numberPadAllowDecimal =
+    numberPadState.allowDecimal;
 
   //
   // Publish the completed snapshot last.
@@ -1107,6 +1283,73 @@ const char *getLCRSweepPlotLabel()
   }
 
   return "|Z|";
+}
+
+
+// Return the drawing and touch region for one Calibration-screen control.
+//
+// Capture is also used for recapture. This keeps every calibration operation
+// in one consistent button column and leaves Save isolated at the lower left.
+LCRRect getLCRCalibrationButton(uint8_t index)
+{
+  const LCRRect &c = lcrLayout.content;
+  constexpr int16_t CAL_Y_OFFSET = 4;
+
+  constexpr int16_t CAPTURE_X = 220;
+  constexpr int16_t CAPTURE_W = 92;
+
+  constexpr int16_t BUTTON_H = 25;
+
+  int16_t x;
+  int16_t y;
+  int16_t w;
+
+  switch (index) {
+    case 0:  // LOAD standard resistance value
+      x = c.x + 48;
+      y = c.y + CAL_Y_OFFSET + 134;
+      w = 90;
+      break;
+
+    case 1:  // V-PGA Characterize Capture
+      x = c.x + CAPTURE_X;
+      y = c.y + CAL_Y_OFFSET + 2;
+      w = CAPTURE_W;
+      break;
+
+    case 2:  // OPEN Capture
+      x = c.x + CAPTURE_X;
+      y = c.y + CAL_Y_OFFSET + 59;
+      w = CAPTURE_W;
+      break;
+
+    case 3:  // SHORT Capture
+      x = c.x + CAPTURE_X;
+      y = c.y + CAL_Y_OFFSET + 97;
+      w = CAPTURE_W;
+      break;
+
+    case 4:  // LOAD Capture
+      x = c.x + CAPTURE_X;
+      y = c.y + CAL_Y_OFFSET + 135;
+      w = CAPTURE_W;
+      break;
+
+    default: // Save
+      x = c.x + 8;
+      y = c.y + CAL_Y_OFFSET + 178;
+      w = 92;
+      break;
+  }
+
+  LCRRect rect = {
+    x,
+    y,
+    w,
+    BUTTON_H
+  };
+
+  return rect;
 }
 
 
@@ -2036,6 +2279,1419 @@ MeasurementPoint simulatedMeasurement(const MeasurementSettings &settings)
 }
 
 
+// Prototype breadboard frequency-calibration anchors.
+//
+// IMPORTANT:
+// These coefficients characterize the present breadboard implementation only.
+// They must not be treated as universal PicoLCR constants. A production PCB
+// must be independently characterized and supplied with its own calibration
+// dataset.
+//
+// Unity values are used initially so interpolation and lookup can be validated
+// without changing the existing measurement result.
+const LCRFrequencyCalibration lcrFrequencyCalibration[] = {
+  {    100, 1.0f, 0.0f },
+  {   1000, 1.0f, 0.0f },
+  {   5000, 1.0f, 0.0f },
+  {  10000, 1.0f, 0.0f },
+  {  20000, 1.0f, 0.0f },
+  {  30000, 1.0f, 0.0f },
+  {  40000, 1.0f, 0.0f },
+  {  50000, 1.0f, 0.0f },
+  {  60000, 1.0f, 0.0f },
+  {  70000, 1.0f, 0.0f },
+  {  80000, 1.0f, 0.0f },
+  {  90000, 1.0f, 0.0f },
+  { 100000, 1.0f, 0.0f },
+  { 110000, 1.0f, 0.0f }
+};
+
+// These coefficients are calculated from the current Open/Short/Load
+// captures and are restored from persistent calibration storage at startup.
+//
+// These coefficients intentionally remain volatile for now. Persistence will
+// be added only after the complete calibration path has been validated.
+LCRFrequencyCalibration
+  lcrRuntimeCalibration[LCR_FREQUENCY_CALIBRATION_COUNT];
+
+bool lcrRuntimeCalibrationValid = false;
+
+// Keep the runtime capture-array size synchronized with the authoritative
+// frequency-calibration anchor table.
+static_assert(
+  sizeof(lcrFrequencyCalibration) /
+    sizeof(lcrFrequencyCalibration[0]) ==
+    LCR_FREQUENCY_CALIBRATION_COUNT,
+  "LCR calibration frequency count mismatch"
+);
+
+
+// Calculate a deterministic checksum over one persistent calibration payload.
+//
+// This detects erased, incomplete, or corrupted calibration data. It is not
+// intended to provide cryptographic integrity.
+uint32_t checksumLCRCalibration(
+  const LCRCalibrationPayload &payload)
+{
+  const uint8_t *data =
+    reinterpret_cast<const uint8_t *>(&payload);
+
+  uint32_t checksum = 2166136261UL;
+
+  for (size_t i = 0; i < sizeof(payload); i++) {
+    checksum ^= data[i];
+    checksum *= 16777619UL;
+  }
+
+  return checksum;
+}
+
+
+// Check whether persistent storage contains a complete LCR calibration block
+// compatible with this firmware.
+bool hasValidLCRCalibration()
+{
+#ifdef EEPROM_START
+  int p = LCR_CAL_EEPROM_START;
+
+  LCRCalibrationHeader header;
+  EEPROM.get(p, header);
+
+  if (header.magic != LCR_CALIBRATION_MAGIC)
+    return false;
+
+  if (header.version != LCR_CALIBRATION_VERSION)
+    return false;
+
+  if (header.payloadSize != sizeof(LCRCalibrationPayload))
+    return false;
+
+  p += sizeof(header);
+
+  LCRCalibrationPayload payload;
+  EEPROM.get(p, payload);
+
+  return header.checksum == checksumLCRCalibration(payload);
+#else
+  return false;
+#endif
+}
+
+
+// Load the last complete persistent LCR calibration into the runtime tables.
+bool loadLCRCalibration()
+{
+#ifdef EEPROM_START
+  int p = LCR_CAL_EEPROM_START;
+
+  LCRCalibrationHeader header;
+  EEPROM.get(p, header);
+
+  if (header.magic != LCR_CALIBRATION_MAGIC ||
+      header.version != LCR_CALIBRATION_VERSION ||
+      header.payloadSize != sizeof(LCRCalibrationPayload)) {
+    return false;
+  }
+
+  p += sizeof(header);
+
+  LCRCalibrationPayload payload;
+  EEPROM.get(p, payload);
+
+  if (header.checksum != checksumLCRCalibration(payload))
+    return false;
+
+  lcrCalibrationLoadResistance = payload.loadResistance;
+
+  memcpy(
+    lcrVoltagePgaPairCorrection,
+    payload.pgaPairCorrections,
+    sizeof(lcrVoltagePgaPairCorrection)
+  );
+
+  memcpy(
+    lcrRuntimeCalibration,
+    payload.runtimeCalibration,
+    sizeof(lcrRuntimeCalibration)
+  );
+
+  lcrCalibrationOpen = payload.openCapture;
+  lcrCalibrationShort = payload.shortCapture;
+  lcrCalibrationLoad = payload.loadCapture;
+
+  lcrPgaCharacterizationValid = true;
+  lcrPgaCharacterizationProgress =
+    LCR_FREQUENCY_CALIBRATION_COUNT;
+
+  lcrRuntimeCalibrationValid = true;
+
+#if LCR_CALIBRATION_DEBUG
+  Debug.println("LCR calibration storage: loaded");
+#endif
+
+  return true;
+#else
+  return false;
+#endif
+}
+
+
+// Persist the complete, already validated LCR instrument calibration.
+//
+// The payload is written before the identifying header. A calibration is
+// therefore recognized on the next boot only when its complete payload and
+// matching checksum are present.
+bool saveLCRCalibration()
+{
+#ifdef EEPROM_START
+  if (!lcrPgaCharacterizationValid ||
+      !lcrRuntimeCalibrationValid ||
+      lcrCalibrationOpen.state != LCR_CAL_CAPTURE_VALID ||
+      lcrCalibrationShort.state != LCR_CAL_CAPTURE_VALID ||
+      lcrCalibrationLoad.state != LCR_CAL_CAPTURE_VALID) {
+    return false;
+  }
+
+  LCRCalibrationPayload payload = {};
+
+  payload.loadResistance = lcrCalibrationLoadResistance;
+
+  memcpy(
+    payload.pgaPairCorrections,
+    lcrVoltagePgaPairCorrection,
+    sizeof(lcrVoltagePgaPairCorrection)
+  );
+
+  memcpy(
+    payload.runtimeCalibration,
+    lcrRuntimeCalibration,
+    sizeof(lcrRuntimeCalibration)
+  );
+
+  payload.openCapture = lcrCalibrationOpen;
+  payload.shortCapture = lcrCalibrationShort;
+  payload.loadCapture = lcrCalibrationLoad;
+
+  LCRCalibrationHeader header = {};
+
+  header.magic = LCR_CALIBRATION_MAGIC;
+  header.version = LCR_CALIBRATION_VERSION;
+  header.payloadSize = sizeof(payload);
+  header.checksum = checksumLCRCalibration(payload);
+
+  int payloadAddress =
+    LCR_CAL_EEPROM_START + sizeof(LCRCalibrationHeader);
+
+  EEPROM.put(payloadAddress, payload);
+
+  // Commit the identifying header only after staging the complete payload.
+  EEPROM.put(LCR_CAL_EEPROM_START, header);
+
+  if (!EEPROM.commit())
+    return false;
+
+#if LCR_CALIBRATION_DEBUG
+  Debug.print("LCR calibration storage: saved ");
+  Debug.print(sizeof(payload));
+  Debug.println(" payload bytes");
+#endif
+
+  return true;
+#else
+  return false;
+#endif
+}
+
+
+// Return frequency-dependent three-term calibration coefficients.
+//
+// Valid runtime coefficients are linearly interpolated between adjacent
+// Open/Short/Load calibration anchors. Frequencies outside the calibrated
+// range use the nearest endpoint.
+//
+// Until runtime calibration has been calculated successfully, identity
+// coefficients keep the calibration path mathematically transparent.
+LCRCalibrationCoefficients getLCRFrequencyCalibration(uint32_t frequency)
+{
+  LCRCalibrationCoefficients identity = {
+    {1.0f, 0.0f},
+    {0.0f, 0.0f},
+    {0.0f, 0.0f}
+  };
+
+  if (!lcrRuntimeCalibrationValid)
+    return identity;
+
+  // Clamp below the first calibration anchor.
+  if (frequency <= lcrRuntimeCalibration[0].frequency)
+    return lcrRuntimeCalibration[0].coefficients;
+
+  uint8_t last =
+    LCR_FREQUENCY_CALIBRATION_COUNT - 1;
+
+  // Clamp above the final calibration anchor.
+  if (frequency >= lcrRuntimeCalibration[last].frequency)
+    return lcrRuntimeCalibration[last].coefficients;
+
+  for (uint8_t i = 0; i < last; i++) {
+    const LCRFrequencyCalibration &lower =
+      lcrRuntimeCalibration[i];
+
+    const LCRFrequencyCalibration &upper =
+      lcrRuntimeCalibration[i + 1];
+
+    if (frequency < lower.frequency ||
+        frequency > upper.frequency) {
+      continue;
+    }
+
+    float span =
+      static_cast<float>(
+        upper.frequency - lower.frequency
+      );
+
+    float position =
+      static_cast<float>(
+        frequency - lower.frequency
+      ) / span;
+
+    LCRCalibrationCoefficients result;
+
+    result.a.re =
+      lower.coefficients.a.re +
+      (upper.coefficients.a.re -
+       lower.coefficients.a.re) * position;
+
+    result.a.im =
+      lower.coefficients.a.im +
+      (upper.coefficients.a.im -
+       lower.coefficients.a.im) * position;
+
+    result.b.re =
+      lower.coefficients.b.re +
+      (upper.coefficients.b.re -
+       lower.coefficients.b.re) * position;
+
+    result.b.im =
+      lower.coefficients.b.im +
+      (upper.coefficients.b.im -
+       lower.coefficients.b.im) * position;
+
+    result.c.re =
+      lower.coefficients.c.re +
+      (upper.coefficients.c.re -
+       lower.coefficients.c.re) * position;
+
+    result.c.im =
+      lower.coefficients.c.im +
+      (upper.coefficients.c.im -
+       lower.coefficients.c.im) * position;
+
+    return result;
+  }
+
+  // This should be unreachable because frequencies outside the calibrated
+  // range were handled above.
+  return identity;
+}
+
+
+// Return the frequency-dependent correction for one adjacent V-PGA pair.
+//
+// Corrections between characterized frequency anchors are interpolated in
+// complex space. Outside the characterized region, the nearest valid endpoint
+// is used rather than extrapolating an unmeasured transfer function.
+bool getLCRVoltagePGAPairCorrection(
+  uint32_t frequency,
+  LCRPGACorrectionPair pair,
+  LCRPhasor &correction)
+{
+  int8_t lower = -1;
+  int8_t upper = -1;
+
+  for (uint8_t i = 0; i < LCR_FREQUENCY_CALIBRATION_COUNT; i++) {
+    if (!lcrVoltagePgaPairCorrection[i][pair].valid)
+      continue;
+
+    uint32_t anchor = lcrFrequencyCalibration[i].frequency;
+
+    if (anchor <= frequency)
+      lower = i;
+
+    if (anchor >= frequency) {
+      upper = i;
+      break;
+    }
+  }
+
+  if (lower < 0)
+    lower = upper;
+
+  if (upper < 0)
+    upper = lower;
+
+  if (lower < 0 || upper < 0)
+    return false;
+
+  if (lower == upper) {
+    correction = lcrVoltagePgaPairCorrection[lower][pair].correction;
+    return true;
+  }
+
+  uint32_t lowerFrequency = lcrFrequencyCalibration[lower].frequency;
+  uint32_t upperFrequency = lcrFrequencyCalibration[upper].frequency;
+
+  float fraction =
+    static_cast<float>(frequency - lowerFrequency) /
+    static_cast<float>(upperFrequency - lowerFrequency);
+
+  const LCRPhasor &a =
+    lcrVoltagePgaPairCorrection[lower][pair].correction;
+
+  const LCRPhasor &b =
+    lcrVoltagePgaPairCorrection[upper][pair].correction;
+
+  correction.re = a.re + (b.re - a.re) * fraction;
+  correction.im = a.im + (b.im - a.im) * fraction;
+
+  return true;
+}
+
+
+// Return the complete complex correction for one V-PGA gain.
+//
+// Each adjacent correction converts the higher-gain response into the
+// equivalent response of the next lower gain. Chaining the required pairs
+// therefore converts any PGA selection back to the common 1x reference.
+bool getLCRVoltagePGACorrection(
+  uint32_t frequency,
+  LCRPGAGain gain,
+  LCRPhasor &correction)
+{
+  correction.re = 1.0f;
+  correction.im = 0.0f;
+
+  if (gain == LCR_PGA_GAIN_1)
+    return true;
+
+  uint8_t lastPair;
+
+  switch (gain) {
+    case LCR_PGA_GAIN_5:
+      lastPair = LCR_PGA_PAIR_1_TO_5;
+      break;
+
+    case LCR_PGA_GAIN_25:
+      lastPair = LCR_PGA_PAIR_5_TO_25;
+      break;
+
+    case LCR_PGA_GAIN_101:
+      lastPair = LCR_PGA_PAIR_25_TO_101;
+      break;
+
+    default:
+      return false;
+  }
+
+  for (uint8_t pair = LCR_PGA_PAIR_1_TO_5; pair <= lastPair; pair++) {
+    LCRPhasor pairCorrection;
+
+    if (!getLCRVoltagePGAPairCorrection(
+          frequency,
+          static_cast<LCRPGACorrectionPair>(pair),
+          pairCorrection)) {
+      return false;
+    }
+
+    LCRPhasor combined = {
+      correction.re * pairCorrection.re -
+        correction.im * pairCorrection.im,
+
+      correction.re * pairCorrection.im +
+        correction.im * pairCorrection.re
+    };
+
+    correction = combined;
+  }
+
+  return true;
+}
+
+// Return the three-term calibration coefficients for the active measurement
+// configuration.
+//
+// Frequency-dependent A/B/C coefficients form the core calibration. The PGA
+// and feedback-preset inputs remain explicit so calibration can later account
+// for configuration-dependent analog paths without changing this interface.
+LCRCalibrationCoefficients getLCRCalibration(
+  uint32_t frequency,
+  LCRPGAGain voltagePgaGain,
+  int8_t feedbackPreset)
+{
+  LCRCalibrationCoefficients coefficients =
+    getLCRFrequencyCalibration(frequency);
+
+  // These inputs are intentionally retained for the production calibration
+  // architecture. No PGA- or Rref-specific coefficient sets are loaded yet.
+  (void)voltagePgaGain;
+  (void)feedbackPreset;
+
+  return coefficients;
+}
+
+
+// Apply the three-term complex calibration model.
+//
+// raw is the complex measurement quantity M presented to the calibration
+// system. The calibrated DUT impedance is recovered using:
+//
+//              B - M
+//       Z = ----------------
+//
+//              M * C - A
+//
+// All operations remain complex so magnitude and phase errors are corrected
+// together before resistance, reactance, capacitance, inductance, Q, and D
+// are derived.
+LCRPhasor applyLCRCalibration(
+  const LCRPhasor &raw,
+  const LCRCalibrationCoefficients &coefficients)
+{
+  LCRPhasor numerator =
+    subtractLCRPhasor(coefficients.b, raw);
+
+  LCRPhasor denominator =
+    subtractLCRPhasor(
+      multiplyLCRPhasor(raw, coefficients.c),
+      coefficients.a
+    );
+
+  return divideLCRPhasor(numerator, denominator);
+}
+
+
+// Solve one three-term Open/Short/Load calibration anchor.
+//
+// The calibration model is:
+//
+//              A * Z + B
+//       M = ----------------
+//              C * Z + 1
+//
+// SHORT has Z = 0, therefore B is simply the measured SHORT value.
+//
+// OPEN has Z approaching infinity, therefore OPEN = A / C.
+//
+// The known resistive LOAD then supplies the remaining constraint needed to
+// solve A and C.
+bool solveLCRCalibrationAnchor(
+  const LCRPhasor &openMeasurement,
+  const LCRPhasor &shortMeasurement,
+  const LCRPhasor &loadMeasurement,
+  float loadResistance,
+  LCRCalibrationCoefficients &coefficients)
+{
+  if (loadResistance <= 0.0f)
+    return false;
+
+  // SHORT: Z = 0, so Mshort = B.
+  coefficients.b = shortMeasurement;
+
+  // From OPEN:
+  //
+  //   Mopen = A / C
+  //
+  // therefore:
+  //
+  //   A = Mopen * C
+  //
+  // Substituting that into the LOAD equation gives:
+  //
+  //                 B - Mload
+  //   C = --------------------------------
+  //       Mload * Zload - Mopen * Zload
+
+  LCRPhasor numerator =
+    subtractLCRPhasor(
+      coefficients.b,
+      loadMeasurement
+    );
+
+  LCRPhasor loadMinusOpen =
+    subtractLCRPhasor(
+      loadMeasurement,
+      openMeasurement
+    );
+
+  LCRPhasor denominator =
+    scaleLCRCalibrationPhasor(
+      loadMinusOpen,
+      loadResistance
+    );
+
+  float denominatorMagnitude =
+    magnitudeLCRPhasor(denominator);
+
+  // Reject a degenerate standard set rather than generating enormous or
+  // undefined coefficients.
+  if (denominatorMagnitude < 1.0e-12f)
+    return false;
+
+  coefficients.c =
+    divideLCRPhasor(
+      numerator,
+      denominator
+    );
+
+  coefficients.a =
+    multiplyLCRPhasor(
+      openMeasurement,
+      coefficients.c
+    );
+
+  return true;
+}
+
+
+// Calculate frequency-dependent three-term calibration from the complete
+// runtime Open/Short/Load datasets.
+//
+// All three standards must contain valid measurements at every calibration
+// anchor. Results remain in RAM until persistent storage is implemented.
+bool calculateLCRCalibration()
+{
+  if (lcrCalibrationOpen.state != LCR_CAL_CAPTURE_VALID ||
+      lcrCalibrationShort.state != LCR_CAL_CAPTURE_VALID ||
+      lcrCalibrationLoad.state != LCR_CAL_CAPTURE_VALID) {
+    return false;
+  }
+
+  lcrRuntimeCalibrationValid = false;
+
+#if LCR_CALIBRATION_DEBUG
+  Debug.println();
+  Debug.println("*** LCR calibration coefficients ***");
+  Debug.print("LOAD standard: ");
+  Debug.print(lcrCalibrationLoadResistance, 3);
+  Debug.println(" Ohm");
+#endif
+
+  for (uint8_t i = 0;
+       i < LCR_FREQUENCY_CALIBRATION_COUNT;
+       i++) {
+
+    const LCRCalibrationCapturePoint &openPoint =
+      lcrCalibrationOpen.points[i];
+
+    const LCRCalibrationCapturePoint &shortPoint =
+      lcrCalibrationShort.points[i];
+
+    const LCRCalibrationCapturePoint &loadPoint =
+      lcrCalibrationLoad.points[i];
+
+    if (!openPoint.valid ||
+        !shortPoint.valid ||
+        !loadPoint.valid) {
+      return false;
+    }
+
+    // All three datasets must describe the same calibration anchor.
+    if (openPoint.frequency != shortPoint.frequency ||
+        openPoint.frequency != loadPoint.frequency) {
+      return false;
+    }
+
+    LCRFrequencyCalibration &result =
+      lcrRuntimeCalibration[i];
+
+    result.frequency = openPoint.frequency;
+
+    if (!solveLCRCalibrationAnchor(
+          openPoint.measurement,
+          shortPoint.measurement,
+          loadPoint.measurement,
+          lcrCalibrationLoadResistance,
+          result.coefficients)) {
+      return false;
+    }
+
+#if LCR_CALIBRATION_DEBUG
+    Debug.println();
+    Debug.print("f=");
+    Debug.print(result.frequency);
+    Debug.println(" Hz");
+
+    Debug.print("  OPEN  |Z|=");
+    Debug.print(
+      magnitudeLCRPhasor(openPoint.measurement),
+      3
+    );
+    Debug.print("  phase=");
+    Debug.println(
+      phaseLCRPhasor(openPoint.measurement),
+      3
+    );
+
+    Debug.print("  SHORT |Z|=");
+    Debug.print(
+      magnitudeLCRPhasor(shortPoint.measurement),
+      3
+    );
+    Debug.print("  phase=");
+    Debug.println(
+      phaseLCRPhasor(shortPoint.measurement),
+      3
+    );
+
+    Debug.print("  LOAD  |Z|=");
+    Debug.print(
+      magnitudeLCRPhasor(loadPoint.measurement),
+      3
+    );
+    Debug.print("  phase=");
+    Debug.println(
+      phaseLCRPhasor(loadPoint.measurement),
+      3
+    );
+
+    Debug.print("  A = ");
+    Debug.print(result.coefficients.a.re, 9);
+    Debug.print(" + j");
+    Debug.println(result.coefficients.a.im, 9);
+
+    Debug.print("  B = ");
+    Debug.print(result.coefficients.b.re, 9);
+    Debug.print(" + j");
+    Debug.println(result.coefficients.b.im, 9);
+
+    Debug.print("  C = ");
+    Debug.print(result.coefficients.c.re, 12);
+    Debug.print(" + j");
+    Debug.println(result.coefficients.c.im, 12);
+#endif
+  }
+
+  lcrRuntimeCalibrationValid = true;
+
+#if LCR_CALIBRATION_DEBUG
+  Debug.println();
+  Debug.println("LCR runtime calibration: VALID");
+#endif
+
+  return true;
+}
+
+
+// Clear every retained frequency point for one calibration standard.
+//
+// This is used both by the UI Clear controls and before starting a new
+// multi-frequency capture so stale points can never survive a recapture.
+void clearLCRCalibrationStandard(
+  LCRCalibrationStandardCapture &capture)
+{
+  // Any change to an Open/Short/Load dataset invalidates coefficients that
+  // were calculated from the previous set of calibration measurements.
+  lcrRuntimeCalibrationValid = false;
+
+  capture.state = LCR_CAL_CAPTURE_EMPTY;
+  capture.completedPoints = 0;
+
+  for (uint8_t i = 0;
+       i < LCR_FREQUENCY_CALIBRATION_COUNT;
+       i++) {
+
+    capture.points[i].frequency =
+      lcrFrequencyCalibration[i].frequency;
+
+    capture.points[i].measurement.re = 0.0f;
+    capture.points[i].measurement.im = 0.0f;
+    capture.points[i].valid = false;
+  }
+}
+
+
+void clearLCRVoltagePGACorrections()
+{
+  for (uint8_t frequencyIndex = 0;
+       frequencyIndex < LCR_FREQUENCY_CALIBRATION_COUNT;
+       frequencyIndex++) {
+
+    for (uint8_t gainIndex = 0;
+         gainIndex < LCR_PGA_GAIN_COUNT;
+         gainIndex++) {
+
+      lcrVoltagePgaCorrection[frequencyIndex][gainIndex].correction.re =
+        1.0f;
+
+      lcrVoltagePgaCorrection[frequencyIndex][gainIndex].correction.im =
+        0.0f;
+
+      lcrVoltagePgaCorrection[frequencyIndex][gainIndex].valid =
+        false;
+    }
+
+    // 1x defines the reference response.
+    lcrVoltagePgaCorrection
+      [frequencyIndex][LCR_PGA_GAIN_1].valid = true;
+  }
+}
+
+
+// Return the Calibration-screen Capture/Cancel button belonging to one
+// physical calibration standard.
+//
+// During acquisition this same button changes from Capture to Cancel, so the
+// synchronous capture loop can poll only the control that is allowed to stop
+// the active operation.
+LCRRect getLCRCalibrationCaptureButton(
+  LCRCalibrationStandard standard)
+{
+  switch (standard) {
+    case LCR_CAL_STANDARD_OPEN:
+      return getLCRCalibrationButton(1);
+
+    case LCR_CAL_STANDARD_SHORT:
+      return getLCRCalibrationButton(3);
+
+    case LCR_CAL_STANDARD_LOAD:
+      return getLCRCalibrationButton(5);
+
+    default:
+      return getLCRCalibrationButton(1);
+  }
+}
+
+
+// Check for a user-requested cancellation during a synchronous calibration
+// capture.
+//
+// The touch that originally pressed Capture may still be physically held when
+// acquisition begins. Cancel therefore remains disarmed until the screen has
+// first been released. A subsequent press inside the active standard's
+// Capture/Cancel button requests cancellation.
+bool checkLCRCalibrationCancel(
+  LCRCalibrationStandard standard,
+  bool &cancelArmed)
+{
+  uint16_t x;
+  uint16_t y;
+
+  bool pressed = readTouch(x, y);
+
+  // Do not recognize Cancel until the original Capture press has been
+  // released. This prevents Capture from immediately cancelling itself.
+  if (!cancelArmed) {
+    if (!pressed)
+      cancelArmed = true;
+
+    return false;
+  }
+
+  if (!pressed)
+    return false;
+
+  LCRRect cancelButton =
+    getLCRCalibrationCaptureButton(standard);
+
+  return pointInLCRRect(x, y, cancelButton);
+}
+
+
+// Check for cancellation of a synchronous calibration operation using an
+// explicitly supplied Capture/Cancel button.
+//
+// Cancel remains disarmed until the touch that started Capture is released.
+bool checkLCRCalibrationButtonCancel(
+  const LCRRect &cancelButton,
+  bool &cancelArmed)
+{
+  uint16_t x;
+  uint16_t y;
+
+  bool pressed = readTouch(x, y);
+
+  // Do not recognize Cancel until the original Capture press has been
+  // released. This prevents Capture from immediately cancelling itself.
+  if (!cancelArmed) {
+    if (!pressed)
+      cancelArmed = true;
+
+    return false;
+  }
+
+  if (!pressed)
+    return false;
+
+  return pointInLCRRect(x, y, cancelButton);
+}
+
+
+// Determine whether one hardware capture contains the channel information
+// required by the caller.
+//
+// Saturated channels are always unusable. Minimum-amplitude checks are applied
+// only to channels whose phasor information is required for the operation.
+LCRCaptureUsability classifyLCRCapture(
+  const LCRCaptureQuality &quality,
+  bool requireCurrent,
+  bool requireVoltage)
+{
+  // Saturation always destroys useful phasor information, even when a
+  // calibration standard does not require a minimum amplitude on that
+  // channel.
+  if (quality.current.saturated)
+    return LCR_CAPTURE_CURRENT_SATURATED;
+
+  if (quality.voltage.saturated)
+    return LCR_CAPTURE_VOLTAGE_SATURATED;
+
+  if (requireCurrent &&
+      quality.current.amplitude < LCR_CAL_CURRENT_MIN) {
+    return LCR_CAPTURE_CURRENT_TOO_LOW;
+  }
+
+  if (requireVoltage &&
+      quality.voltage.amplitude < LCR_CAL_VOLTAGE_MIN) {
+    return LCR_CAPTURE_VOLTAGE_TOO_LOW;
+  }
+
+  return LCR_CAPTURE_USABLE;
+}
+
+
+// Determine whether two completed calibration-standard captures are too
+// similar to represent different physical Open/Short/Load standards.
+//
+// This deliberately does not assume what absolute uncalibrated OPEN or SHORT
+// impedance should be. It only rejects two standards that produced nearly
+// the same complex measurement across most calibration frequency anchors.
+bool areLCRCalibrationCapturesTooSimilar(
+  const LCRCalibrationStandardCapture &first,
+  const LCRCalibrationStandardCapture &second)
+{
+  constexpr float SIMILARITY_LIMIT = 0.15f;
+  constexpr uint8_t REQUIRED_SIMILAR_POINTS =
+    LCR_FREQUENCY_CALIBRATION_COUNT * 3 / 4;
+
+  uint8_t similarPoints = 0;
+  uint8_t comparedPoints = 0;
+
+  for (uint8_t i = 0;
+       i < LCR_FREQUENCY_CALIBRATION_COUNT;
+       i++) {
+
+    if (!first.points[i].valid || !second.points[i].valid)
+      continue;
+
+    const LCRPhasor &a = first.points[i].measurement;
+    const LCRPhasor &b = second.points[i].measurement;
+
+    float magnitudeA = magnitudeLCRPhasor(a);
+    float magnitudeB = magnitudeLCRPhasor(b);
+
+    float referenceMagnitude =
+      magnitudeA > magnitudeB ? magnitudeA : magnitudeB;
+
+    if (referenceMagnitude <= 0.0f)
+      continue;
+
+    float differenceRe = a.re - b.re;
+    float differenceIm = a.im - b.im;
+
+    LCRPhasor difference = {
+      differenceRe,
+      differenceIm
+    };
+
+    float normalizedDifference =
+      magnitudeLCRPhasor(difference) / referenceMagnitude;
+
+    comparedPoints++;
+
+    if (normalizedDifference < SIMILARITY_LIMIT)
+      similarPoints++;
+  }
+
+  if (comparedPoints < REQUIRED_SIMILAR_POINTS)
+    return false;
+
+  return similarPoints >= REQUIRED_SIMILAR_POINTS;
+}
+
+
+// Validate a newly completed calibration standard against standards already
+// retained in RAM.
+//
+// A calibration set must contain electrically distinct OPEN, SHORT, and LOAD
+// measurements. This catches common setup mistakes such as pressing Capture
+// for the next standard without physically changing the calibration leads.
+bool validateLCRCalibrationStandardSeparation(
+  LCRCalibrationStandard standard,
+  const LCRCalibrationStandardCapture &capture)
+{
+  if (standard != LCR_CAL_STANDARD_OPEN &&
+      lcrCalibrationOpen.state == LCR_CAL_CAPTURE_VALID &&
+      areLCRCalibrationCapturesTooSimilar(
+        capture,
+        lcrCalibrationOpen)) {
+
+#if LCR_CALIBRATION_DEBUG
+    Debug.println(
+      "LCR calibration ERROR: capture too similar to OPEN"
+    );
+#endif
+
+    return false;
+  }
+
+  if (standard != LCR_CAL_STANDARD_SHORT &&
+      lcrCalibrationShort.state == LCR_CAL_CAPTURE_VALID &&
+      areLCRCalibrationCapturesTooSimilar(
+        capture,
+        lcrCalibrationShort)) {
+
+#if LCR_CALIBRATION_DEBUG
+    Debug.println(
+      "LCR calibration ERROR: capture too similar to SHORT"
+    );
+#endif
+
+    return false;
+  }
+
+  if (standard != LCR_CAL_STANDARD_LOAD &&
+      lcrCalibrationLoad.state == LCR_CAL_CAPTURE_VALID &&
+      areLCRCalibrationCapturesTooSimilar(
+        capture,
+        lcrCalibrationLoad)) {
+
+#if LCR_CALIBRATION_DEBUG
+    Debug.println(
+      "LCR calibration ERROR: capture too similar to LOAD"
+    );
+#endif
+
+    return false;
+  }
+
+  return true;
+}
+
+
+// Capture one physical Open/Short/Load standard across every calibration
+// frequency anchor.
+//
+// At each frequency, 32 corrected I_MEAS and V_MEAS phasors are
+// phase-referenced before averaging. OPEN uses V_MEAS as the reference
+// because its current approaches the noise floor. SHORT and LOAD use I_MEAS.
+//
+// The standard becomes VALID only if every frequency anchor succeeds.
+bool captureLCRCalibrationStandard(
+  LCRCalibrationStandard standard,
+  LCRCalibrationStandardCapture &capture)
+{
+  constexpr uint8_t CAPTURE_COUNT = 32;
+  constexpr uint8_t MIN_VALID_CAPTURES = 24;
+  constexpr uint8_t PGA_PROBE_COUNT = 3;
+  constexpr float PGA_TARGET_AMPLITUDE = 50.0f;
+
+  // Calibration may use any characterized voltage-PGA range. The selected
+  // range is normalized and complex-corrected by measureLCRHardwareImpedance()
+  // before its calibration phasors are returned.
+  static const LCRPGAGain voltagePgaGains[] = {
+    LCR_PGA_GAIN_1,
+    LCR_PGA_GAIN_5,
+    LCR_PGA_GAIN_25,
+    LCR_PGA_GAIN_101
+  };
+
+  // Cancel is armed only after the touch that started Capture is released.
+  bool cancelArmed = false;
+
+  int8_t feedbackPreset = lcrCalibrationFeedbackPreset;
+
+  if (feedbackPreset < 0 ||
+      feedbackPreset >= FEEDBACK_PRESET_COUNT) {
+
+    clearLCRCalibrationStandard(capture);
+    return false;
+  }
+
+  // A new capture replaces the complete previous dataset. No frequency point
+  // from an older calibration attempt is allowed to survive.
+  clearLCRCalibrationStandard(capture);
+  capture.state = LCR_CAL_CAPTURE_CAPTURING;
+
+  // Immediately expose the active capture state and Cancel control before the
+  // first potentially lengthy frequency acquisition begins.
+  drawLCRCalibration();
+  publishLCRWebUIState();
+
+  lcrSettings.voltagePgaGain = LCR_PGA_GAIN_1;
+  selectLCRVoltagePGAGain(LCR_PGA_GAIN_1);
+
+  // O/S/L keeps the current path at 1x. The voltage path is selected
+  // independently at each frequency anchor after PGA characterization has
+  // established the correction needed to normalize different V-PGA gains.
+  lcrSettings.currentPgaGain = LCR_PGA_GAIN_1;
+  selectLCRCurrentPGAGain(LCR_PGA_GAIN_1);
+
+  selectLCRFeedbackPreset(feedbackPreset);
+
+  float feedbackResistance =
+    feedbackPresets[feedbackPreset].effectiveResistance;
+
+  // Allow the complete calibration analog path to settle after changing the
+  // PGA and feedback selections.
+  delay(5);
+
+  const char *standardName =
+    standard == LCR_CAL_STANDARD_OPEN ? "OPEN" :
+    standard == LCR_CAL_STANDARD_SHORT ? "SHORT" :
+    "LOAD";
+
+#if LCR_CALIBRATION_DEBUG
+  Debug.println();
+  Debug.print("LCR calibration sweep: ");
+  Debug.println(standardName);
+#endif
+
+  for (uint8_t pointIndex = 0;
+       pointIndex < LCR_FREQUENCY_CALIBRATION_COUNT;
+       pointIndex++) {
+
+    uint32_t frequency =
+      lcrFrequencyCalibration[pointIndex].frequency;
+
+    LCRCalibrationCapturePoint &point =
+      capture.points[pointIndex];
+
+    point.frequency = frequency;
+    point.measurement.re = 0.0f;
+    point.measurement.im = 0.0f;
+    point.valid = false;
+
+    // Set the physical excitation frequency for this calibration anchor.
+    // The setter also provides the required analog settling delay whenever
+    // the excitation frequency changes.
+    setLCRGeneratorFrequency(frequency);
+
+    // Probe the voltage PGA ranges before retaining calibration captures.
+    // Choose the first safe gain that reaches the preferred ADC amplitude.
+    // If no gain reaches the target, retain the highest safe gain.
+    LCRPGAGain selectedVoltagePga = LCR_PGA_GAIN_1;
+    bool foundSafeGain = false;
+
+    for (uint8_t gainIndex = 0;
+         gainIndex < LCR_PGA_GAIN_COUNT;
+         gainIndex++) {
+
+      LCRPGAGain probeGain = voltagePgaGains[gainIndex];
+
+      selectLCRVoltagePGAGain(probeGain);
+      delay(2);
+
+      float probeAmplitudeSum = 0.0f;
+      uint8_t validProbes = 0;
+      bool unsafeGain = false;
+
+      for (uint8_t probe = 0; probe < PGA_PROBE_COUNT; probe++) {
+        LCRPhasor probeImpedance;
+        LCRCaptureQuality probeQuality = {};
+
+        if (!measureLCRHardwareImpedance(
+              frequency,
+              feedbackResistance,
+              probeImpedance,
+              probeQuality)) {
+          continue;
+        }
+
+        if (probeQuality.voltage.saturated ||
+            probeQuality.voltage.headroomLimited) {
+          unsafeGain = true;
+          break;
+        }
+
+        probeAmplitudeSum += probeQuality.voltage.amplitude;
+        validProbes++;
+      }
+
+      if (unsafeGain)
+        break;
+
+      if (validProbes == 0)
+        continue;
+
+      float probeAmplitude = probeAmplitudeSum / validProbes;
+
+#if LCR_CALIBRATION_DEBUG
+      Debug.print("LCR calibration PGA probe: ");
+      Debug.print(standardName);
+      Debug.print("  f=");
+      Debug.print(frequency);
+      Debug.print(" Hz  V-PGA=");
+      Debug.print(getLCRPGAGainLabel(probeGain));
+      Debug.print("  Vamp=");
+      Debug.println(probeAmplitude, 2);
+#endif
+
+      selectedVoltagePga = probeGain;
+      foundSafeGain = true;
+
+      if (probeAmplitude >= PGA_TARGET_AMPLITUDE)
+        break;
+    }
+
+    if (!foundSafeGain) {
+#if LCR_CALIBRATION_DEBUG
+      Debug.print("LCR calibration FAILED at ");
+      Debug.print(frequency);
+      Debug.println(" Hz: no safe V-PGA");
+#endif
+
+      clearLCRCalibrationStandard(capture);
+      return false;
+    }
+
+    selectLCRVoltagePGAGain(selectedVoltagePga);
+    delay(2);
+
+    LCRPhasor currentSum = {0.0f, 0.0f};
+    LCRPhasor voltageSum = {0.0f, 0.0f};
+
+    float currentAmplitudeSum = 0.0f;
+    float voltageAmplitudeSum = 0.0f;
+
+    uint8_t validCaptures = 0;
+
+    for (uint8_t i = 0; i < CAPTURE_COUNT; i++) {
+
+      // The normal LCR event loop cannot process touchscreen input while this
+      // synchronous calibration sweep is running. Poll the active Cancel
+      // control between individual hardware acquisitions instead.
+      if (checkLCRCalibrationCancel(
+            standard,
+            cancelArmed)) {
+
+#if LCR_CALIBRATION_DEBUG
+        Debug.print("LCR calibration ");
+        Debug.print(standardName);
+        Debug.println(": cancelled");
+#endif
+
+        // A partial standard must never survive cancellation or become
+        // eligible for coefficient calculation.
+        clearLCRCalibrationStandard(capture);
+        drawLCRCalibration();
+
+        return false;
+      }
+
+      LCRPhasor impedance;
+      LCRCaptureQuality quality = {};
+      LCRCalibrationPhasors phasors;
+
+      if (!measureLCRHardwareImpedance(
+            frequency,
+            feedbackResistance,
+            impedance,
+            quality,
+            &phasors)) {
+        continue;
+      }
+
+      // Each calibration standard intentionally drives one extreme of the
+      // measurement range:
+      //
+      // OPEN:
+      //   Current approaches zero, so require a trustworthy voltage signal.
+      //
+      // SHORT:
+      //   Voltage approaches zero, so require a trustworthy current signal.
+      //
+      // LOAD:
+      //   Both channels must contain useful signal because their ratio
+      //   represents the known finite calibration impedance.
+      bool requireCurrent =
+        standard != LCR_CAL_STANDARD_OPEN;
+
+      bool requireVoltage =
+        standard != LCR_CAL_STANDARD_SHORT;
+
+      LCRCaptureUsability usability =
+        classifyLCRCapture(
+          quality,
+          requireCurrent,
+          requireVoltage
+        );
+
+      if (usability != LCR_CAPTURE_USABLE) {
+#if LCR_CALIBRATION_DEBUG
+        Debug.print("LCR calibration rejected capture: ");
+        Debug.println(static_cast<int>(usability));
+#endif
+        continue;
+      }
+
+      float referencePhase;
+
+      // OPEN current is extremely small, so the voltage channel provides the
+      // stable phase reference. SHORT and LOAD use the current channel.
+      if (standard == LCR_CAL_STANDARD_OPEN) {
+        referencePhase =
+          atan2f(phasors.voltage.im, phasors.voltage.re);
+      } else {
+        referencePhase =
+          atan2f(phasors.current.im, phasors.current.re);
+      }
+
+      // Rotate both channels by the same phase so their relative phase is
+      // preserved while arbitrary generator phase is removed.
+      LCRPhasor currentRelative =
+        rotateLCRPhasor(
+          phasors.current,
+          -referencePhase
+        );
+
+      LCRPhasor voltageRelative =
+        rotateLCRPhasor(
+          phasors.voltage,
+          -referencePhase
+        );
+
+      currentSum.re += currentRelative.re;
+      currentSum.im += currentRelative.im;
+
+      voltageSum.re += voltageRelative.re;
+      voltageSum.im += voltageRelative.im;
+
+      currentAmplitudeSum += quality.current.amplitude;
+      voltageAmplitudeSum += quality.voltage.amplitude;
+
+      validCaptures++;
+    }
+
+    // A complete standard requires every frequency anchor. Abort immediately
+    // if one anchor cannot produce any valid hardware captures.
+    if (validCaptures < MIN_VALID_CAPTURES) {
+#if LCR_CALIBRATION_DEBUG
+      Debug.print("LCR calibration FAILED at ");
+      Debug.print(frequency);
+      Debug.print(" Hz: ");
+      Debug.print(validCaptures);
+      Debug.print("/");
+      Debug.print(CAPTURE_COUNT);
+      Debug.println(" usable captures");
+#endif
+
+      clearLCRCalibrationStandard(capture);
+      return false;
+    }
+
+    LCRPhasor currentAverage = {
+      currentSum.re / validCaptures,
+      currentSum.im / validCaptures
+    };
+
+    LCRPhasor voltageAverage = {
+      voltageSum.re / validCaptures,
+      voltageSum.im / validCaptures
+    };
+
+    float currentAmplitude = currentAmplitudeSum / validCaptures;
+    float voltageAmplitude = voltageAmplitudeSum / validCaptures;
+
+    // Divide only after coherent averaging. This remains especially important
+    // for OPEN, whose current channel is close to the ADC noise floor.
+    LCRPhasor ratio =
+      divideLCRPhasor(
+        voltageAverage,
+        currentAverage
+      );
+
+    float currentSenseResistance =
+      feedbackPresets[feedbackPreset].physicalResistance +
+      LCR_TIA_INPUT_RESISTANCE;
+
+    point.measurement =
+      scaleLCRPhasor(
+        ratio,
+        -currentSenseResistance /
+          LCR_VOLTAGE_DIFF_GAIN
+      );
+
+    point.valid = true;
+
+    // Publish completion of this frequency anchor for the Calibration-screen
+    // progress indicator.
+    capture.completedPoints = pointIndex + 1;
+
+    // Redraw and publish only between complete frequency anchors. Acquisition
+    // itself remains uninterrupted during each 32-capture coherent average.
+    drawLCRCalibration();
+    publishLCRWebUIState();
+
+#if LCR_CALIBRATION_DEBUG
+    Debug.print("LCR calibration ");
+    Debug.print(standardName);
+    Debug.print("  f=");
+    Debug.print(frequency);
+    Debug.print(" Hz  V-PGA=");
+    Debug.print(getLCRPGAGainLabel(lcrSettings.voltagePgaGain));
+    Debug.print("  captures=");
+    Debug.print(validCaptures);
+    Debug.print("/");
+    Debug.print(CAPTURE_COUNT);
+    Debug.print("  Iamp=");
+    Debug.print(currentAmplitude, 2);
+    Debug.print("  Vamp=");
+    Debug.print(voltageAmplitude, 2);
+    Debug.print("  |Z|=");
+    Debug.print(
+      magnitudeLCRPhasor(point.measurement),
+      3
+    );
+    Debug.print("  phase=");
+    Debug.print(
+      phaseLCRPhasor(point.measurement),
+      3
+    );
+    Debug.println(" deg");
+#endif
+  }
+
+  // A technically clean acquisition is not necessarily the requested
+  // calibration standard. Reject a completed capture if it is effectively
+  // indistinguishable from another standard already retained in RAM.
+  if (!validateLCRCalibrationStandardSeparation(
+        standard,
+        capture)) {
+
+    capture.state = LCR_CAL_CAPTURE_ERROR;
+
+#if LCR_CALIBRATION_DEBUG
+    Debug.print("LCR calibration ");
+    Debug.print(standardName);
+    Debug.println(": ERROR");
+#endif
+
+    drawLCRCalibration();
+    return false;
+  }
+
+  capture.state = LCR_CAL_CAPTURE_VALID;
+
+#if LCR_CALIBRATION_DEBUG
+  Debug.print("LCR calibration ");
+  Debug.print(standardName);
+  Debug.println(": complete");
+#endif
+
+  return true;
+}
+
+
 // Perform one physical LCR measurement using the AD9833 excitation source
 // and the dual-channel ADC/DMA/Goertzel impedance backend.
 MeasurementPoint hardwareMeasurement(const MeasurementSettings &settings)
@@ -2223,8 +3879,7 @@ MeasurementPoint hardwareMeasurement(const MeasurementSettings &settings)
   //
   // Move downward if ADC headroom is limited. Move upward if the voltage
   // signal is too weak. Otherwise retain the current gain.
-  if (settings.autoRange) {
-
+  if (settings.autoVoltagePga) {
     uint8_t gainIndex =
       static_cast<uint8_t>(settings.voltagePgaGain);
 
@@ -2284,6 +3939,41 @@ MeasurementPoint hardwareMeasurement(const MeasurementSettings &settings)
   }
 #endif
 
+  LCRPhasor rawImpedance = impedance;
+
+  int8_t feedbackPreset =
+    getLCRFeedbackPresetIndex(feedbackResistance);
+
+  // Select the three-term Open/Short/Load calibration coefficients for the
+  // frequency and analog configuration used by this measurement.
+  LCRCalibrationCoefficients coefficients =
+    getLCRCalibration(
+      settings.frequency,
+      settings.voltagePgaGain,
+      feedbackPreset
+    );
+
+  impedance =
+    applyLCRCalibration(
+      impedance,
+      coefficients
+    );
+
+#if LCR_CALIBRATION_DEBUG
+  Debug.print("LCR CAL raw: |Z|=");
+  Debug.print(magnitudeLCRPhasor(rawImpedance), 3);
+
+  Debug.print(" phase=");
+  Debug.print(phaseLCRPhasor(rawImpedance), 3);
+
+  Debug.print("  corrected: |Z|=");
+  Debug.print(magnitudeLCRPhasor(impedance), 3);
+
+  Debug.print(" phase=");
+  Debug.println(phaseLCRPhasor(impedance), 3);
+#endif
+
+
   measurement.frequency = settings.frequency;
   measurement.resistance = impedance.re;
   measurement.reactance = impedance.im;
@@ -2339,6 +4029,9 @@ void enterLCRMode()
   lcrCaptureFailureDumped = false;
 
   instrumentMode = MODE_LCR;
+  // Persist the user's instrument selection using the existing delayed EEPROM
+  // save mechanism rather than writing flash immediately on every mode change.
+  saveTimer = 5000;
   lcrTab = LCR_TAB_MEASURE;
 
   // The touch that selected LCR on the Scope screen may still be held.
@@ -2359,6 +4052,33 @@ void enterLCRMode()
 
   initializeLCR();
   initializeLCRCapture();
+
+  // Restore the instrument calibration before normal LCR measurements begin.
+  // A missing, incompatible, or corrupt block leaves the analyzer uncalibrated
+  // and preserves the existing identity-correction behavior.
+  bool storedCalibrationLoaded = loadLCRCalibration();
+
+#if LCR_CALIBRATION_DEBUG
+  // Report the persistent calibration state when the LCR subsystem is
+  // initialized. Calibration belongs to the LCR instrument rather than the
+  // generic Scope startup path.
+  Debug.print("LCR calibration storage: ");
+  Debug.println(
+    storedCalibrationLoaded ? "valid" : "not calibrated"
+  );
+
+  Debug.print("sizeof LCRCalibrationCapturePoint = ");
+  Debug.println(sizeof(LCRCalibrationCapturePoint));
+
+  Debug.print("sizeof LCRCalibrationStandardCapture = ");
+  Debug.println(sizeof(LCRCalibrationStandardCapture));
+
+  Debug.print("sizeof LCRCalibrationPayload = ");
+  Debug.println(sizeof(LCRCalibrationPayload));
+
+  Debug.print("sizeof LCRCalibrationHeader = ");
+  Debug.println(sizeof(LCRCalibrationHeader));
+#endif
 
 #if LCR_RUN_CHANNEL_MATCH_TEST
   // Characterize relative ADC-channel gain and phase before normal LCR use.
@@ -2392,6 +4112,10 @@ void exitLCRMode()
 
   instrumentMode = MODE_SCOPE;
 
+  // Persist the user's instrument selection using the existing delayed EEPROM
+  // save mechanism rather than writing flash immediately on every mode change.
+  saveTimer = 5000;
+
   display.fillScreen(BGCOLOR);
   DrawText();
 }
@@ -2402,6 +4126,40 @@ void exitLCRMode()
 // interfaces operate the same instrument controls and navigation.
 void handleLCRInputTouch(uint16_t x, uint16_t y)
 {
+  // NumberPad has exclusive touchscreen ownership while the Calibration LOAD
+  // editor is active. Handle completion here so the generic NumberPad remains
+  // unaware of LCR settings or screen behavior.
+  if (lcrCalibrationEditingLoad &&
+      numberPadIsActive()) {
+
+    NumberPadResult result =
+      handleNumberPadTouch(x, y);
+
+    if (result == NUMBER_PAD_ACCEPTED) {
+      // Commit the new LOAD resistance only after NumberPad has validated it.
+      lcrCalibrationLoadResistance =
+        getNumberPadValue();
+ 
+      // Every retained LOAD frequency point belongs to the previous known
+      // resistance. Changing that resistance invalidates the complete LOAD
+      // calibration dataset.
+      clearLCRCalibrationStandard(lcrCalibrationLoad);
+
+      lcrCalibrationEditingLoad = false;
+      lcrDisplayDirty = true;
+
+      drawLCRScreen();
+    }
+    else if (result == NUMBER_PAD_CANCELLED) {
+      // Cancel leaves the previously configured LOAD resistance unchanged.
+      lcrCalibrationEditingLoad = false;
+      lcrDisplayDirty = true;
+
+      drawLCRScreen();
+    }
+    return;
+  }
+
   //
   // Top-level analyzer tabs
   //
@@ -2452,6 +4210,21 @@ void handleLCRInputTouch(uint16_t x, uint16_t y)
 
   if (lcrUIState == LCR_UI_SWEEP_PLOT_SELECT) {
     handleLCRSweepPlotSelectorTouch(x, y);
+    return;
+  }
+
+  //
+  // Calibration Controls
+  //
+
+  // Calibration owns all non-tab touchscreen coordinates while its normal
+  // screen is active. Some controls intentionally extend below the generic
+  // content rectangle, so restricting dispatch to lcrLayout.content would make
+  // the lower SHORT/LOAD controls unreachable.
+  if (lcrTab == LCR_TAB_CALIBRATION &&
+      lcrUIState == LCR_UI_NORMAL) {
+
+    handleLCRCalibrationTouch(x, y);
     return;
   }
 
@@ -3290,13 +5063,6 @@ bool captureLCRRawTest(uint32_t frequency, LCRCapturePlan &plan)
         plan,
         fifoStatus
       );
-#if FIFO_HOLD 
-      lcrMeasureState = LCR_MEASURE_HOLD;
-
-      Debug.println(
-        "LCR Measure forced to HOLD after ADC capture failure."
-      );
-#endif
 #endif
 
     }
@@ -3356,6 +5122,29 @@ LCRPhasor subtractLCRPhasor(const LCRPhasor &a, const LCRPhasor &b)
 }
 
 
+// Multiply two complex phasors.
+//
+//   (a.re + j*a.im) * (b.re + j*b.im)
+//
+//     real = a.re*b.re - a.im*b.im
+//     imag = a.re*b.im + a.im*b.re
+//
+// The three-term Open/Short/Load calibration uses this operation for the
+// M*C term in the denominator of the corrected-impedance equation.
+LCRPhasor multiplyLCRPhasor(const LCRPhasor &a, const LCRPhasor &b)
+{
+  LCRPhasor result;
+
+  result.re =
+    a.re * b.re - a.im * b.im;
+
+  result.im =
+    a.re * b.im + a.im * b.re;
+
+  return result;
+}
+
+
 // Divide one complex phasor by another.
 LCRPhasor divideLCRPhasor(const LCRPhasor &a, const LCRPhasor &b)
 {
@@ -3377,6 +5166,19 @@ LCRPhasor scaleLCRPhasor(const LCRPhasor &p, float scale)
   return { p.re * scale, p.im * scale };
 }
 
+
+// Multiply a complex phasor by a real scalar.
+LCRPhasor scaleLCRCalibrationPhasor(
+  const LCRPhasor &value,
+  float scale)
+{
+  LCRPhasor result = {
+    value.re * scale,
+    value.im * scale
+  };
+
+  return result;
+}
 
 // Return the phase of a complex phasor in degrees.
 float phaseLCRPhasor(const LCRPhasor &p)
@@ -3693,6 +5495,440 @@ void runLCRChannelMatchTest()
 }
 
 
+// Characterize the voltage-measurement PGA across the same frequency anchors
+// used by O/S/L calibration.
+//
+// Each gain is sampled repeatedly. Unusable captures are discarded using the
+// same quality classifier used by calibration. The retained voltage phasors
+// are coherently averaged so overlapping PGA ranges can be compared directly.
+void runLCRPGACharacterizationTest()
+{
+  constexpr uint8_t CAPTURE_COUNT = 16;
+  constexpr uint8_t MIN_VALID_CAPTURES = 8;
+
+  // Cancel is armed only after the touch that started Capture is released.
+  bool cancelArmed = false;
+
+  lcrPgaCharacterizationActive = true;
+  lcrPgaCharacterizationValid = false;
+  lcrPgaCharacterizationProgress = 0;
+
+  drawLCRCalibration();
+  publishLCRWebUIState();
+
+  static const LCRPGAGain gains[] = {
+    LCR_PGA_GAIN_1,
+    LCR_PGA_GAIN_5,
+    LCR_PGA_GAIN_25,
+    LCR_PGA_GAIN_101
+  };
+
+  // Retain the averaged voltage phasor for each PGA gain at the current
+  // frequency so the gain paths can be compared after all four are measured.
+  LCRPhasor gainVoltage[LCR_PGA_GAIN_COUNT];
+  bool gainValid[LCR_PGA_GAIN_COUNT];
+
+  LCRPGAGain savedVoltageGain = lcrSettings.voltagePgaGain;
+  LCRPGAGain savedCurrentGain = lcrSettings.currentPgaGain;
+
+  float feedbackResistance = lcrSettings.feedbackResistance;
+
+  Debug.println();
+  Debug.println("=== LCR V-PGA CHARACTERIZATION ===");
+
+  for (uint8_t f = 0;
+       f < LCR_FREQUENCY_CALIBRATION_COUNT;
+       f++) {
+
+    uint32_t frequency = lcrFrequencyCalibration[f].frequency;
+
+    setLCRGeneratorFrequency(frequency);
+
+    // Start this frequency with no usable PGA measurements retained.
+    for (uint8_t gainIndex = 0;
+         gainIndex < LCR_PGA_GAIN_COUNT;
+         gainIndex++) {
+
+      gainVoltage[gainIndex].re = 0.0f;
+      gainVoltage[gainIndex].im = 0.0f;
+      gainValid[gainIndex] = false;
+    }
+
+    // No pair correction at this frequency is valid until both gains in the
+    // pair have produced usable characterization measurements.
+    for (uint8_t pairIndex = 0;
+         pairIndex < LCR_PGA_PAIR_COUNT;
+         pairIndex++) {
+
+      lcrVoltagePgaPairCorrection[f][pairIndex].correction.re = 1.0f;
+      lcrVoltagePgaPairCorrection[f][pairIndex].correction.im = 0.0f;
+      lcrVoltagePgaPairCorrection[f][pairIndex].valid = false;
+    }
+
+    Debug.println();
+    Debug.print("FREQ ");
+    Debug.print(frequency);
+    Debug.println(" Hz");
+
+    for (uint8_t g = 0;
+         g < sizeof(gains) / sizeof(gains[0]);
+         g++) {
+
+      LCRPGAGain gain = gains[g];
+
+      selectLCRVoltagePGAGain(gain);
+      selectLCRCurrentPGAGain(LCR_PGA_GAIN_1);
+
+      delay(5);
+
+      LCRPhasor voltageSum = {0.0f, 0.0f};
+
+      float currentAmplitudeSum = 0.0f;
+      float voltageAmplitudeSum = 0.0f;
+
+      uint8_t validCaptures = 0;
+
+      uint8_t captureErrors = 0;
+      uint8_t currentTooLow = 0;
+      uint8_t voltageTooLow = 0;
+      uint8_t currentSaturated = 0;
+      uint8_t voltageSaturated = 0;
+
+      for (uint8_t captureIndex = 0;
+           captureIndex < CAPTURE_COUNT;
+           captureIndex++) {
+
+        // The normal LCR event loop cannot process touchscreen input while
+        // this synchronous characterization is running. Poll the active
+        // Cancel control between individual hardware acquisitions instead.
+        if (checkLCRCalibrationButtonCancel(
+              getLCRCalibrationButton(1),
+              cancelArmed)) {
+
+          Debug.println();
+          Debug.println("LCR V-PGA characterization: cancelled");
+
+          lcrPgaCharacterizationActive = false;
+          lcrPgaCharacterizationValid = false;
+          lcrPgaCharacterizationProgress = 0;
+
+          selectLCRVoltagePGAGain(savedVoltageGain);
+          selectLCRCurrentPGAGain(savedCurrentGain);
+
+          drawLCRCalibration();
+          return;
+        }
+
+        LCRPhasor impedance;
+        LCRCaptureQuality quality = {};
+        LCRCalibrationPhasors phasors;
+
+        bool valid =
+          measureLCRHardwareImpedance(
+            frequency,
+            feedbackResistance,
+            impedance,
+            quality,
+            &phasors
+          );
+
+        if (!valid) {
+          captureErrors++;
+          continue;
+        }
+
+        LCRCaptureUsability usability =
+          classifyLCRCapture(
+            quality,
+            true,
+            true
+          );
+
+        if (usability != LCR_CAPTURE_USABLE) {
+          switch (usability) {
+            case LCR_CAPTURE_CURRENT_TOO_LOW:
+              currentTooLow++;
+              break;
+
+            case LCR_CAPTURE_VOLTAGE_TOO_LOW:
+              voltageTooLow++;
+              break;
+
+            case LCR_CAPTURE_CURRENT_SATURATED:
+              currentSaturated++;
+              break;
+
+            case LCR_CAPTURE_VOLTAGE_SATURATED:
+              voltageSaturated++;
+              break;
+
+            default:
+              break;
+          }
+
+          continue;
+        }
+
+        // Independent hardware captures do not share an absolute generator
+        // phase. Rotate the voltage phasor into the simultaneously measured
+        // current-channel reference frame before coherent averaging.
+        //
+        // I-PGA remains fixed at 1x throughout characterization, so this
+        // preserves the V/I phase shift introduced by the DUT and V-PGA while
+        // removing arbitrary capture-to-capture generator phase.
+        float referencePhase =
+          atan2f(
+            phasors.current.im,
+            phasors.current.re
+          );
+
+        LCRPhasor voltageRelative =
+          rotateLCRPhasor(
+            phasors.voltage,
+            -referencePhase
+          );
+
+        voltageSum.re += voltageRelative.re;
+        voltageSum.im += voltageRelative.im;
+
+        currentAmplitudeSum += quality.current.amplitude;
+        voltageAmplitudeSum += quality.voltage.amplitude;
+
+        validCaptures++;
+      }
+
+      Debug.print("PGA ");
+      Debug.print(getLCRPGAGainValue(gain), 0);
+      Debug.print("x  ");
+
+      if (validCaptures < MIN_VALID_CAPTURES) {
+        Debug.print("UNUSABLE  good=");
+        Debug.print(validCaptures);
+        Debug.print("/");
+        Debug.print(CAPTURE_COUNT);
+
+        Debug.print(" err=");
+        Debug.print(captureErrors);
+
+        Debug.print(" I_low=");
+        Debug.print(currentTooLow);
+
+        Debug.print(" V_low=");
+        Debug.print(voltageTooLow);
+
+        Debug.print(" I_sat=");
+        Debug.print(currentSaturated);
+
+        Debug.print(" V_sat=");
+        Debug.println(voltageSaturated);
+
+        continue;
+      }
+
+      LCRPhasor voltageAverage = {
+        voltageSum.re / validCaptures,
+        voltageSum.im / validCaptures
+      };
+
+      // Keep this usable result until all PGA gains at this frequency have
+      // been measured.
+      gainVoltage[gain] = voltageAverage;
+      gainValid[gain] = true;
+
+      float voltageMagnitude = magnitudeLCRPhasor(voltageAverage);
+      float voltagePhase = phaseLCRPhasor(voltageAverage);
+      float currentAmplitude = currentAmplitudeSum / validCaptures;
+      float voltageAmplitude = voltageAmplitudeSum / validCaptures;
+
+      Debug.print("USABLE  good=");
+      Debug.print(validCaptures);
+      Debug.print("/");
+      Debug.print(CAPTURE_COUNT);
+
+      Debug.print("  Iamp=");
+      Debug.print(currentAmplitude, 2);
+
+      Debug.print("  Vamp=");
+      Debug.print(voltageAmplitude, 2);
+
+      Debug.print("  V.re=");
+      Debug.print(voltageAverage.re, 6);
+
+      Debug.print("  V.im=");
+      Debug.print(voltageAverage.im, 6);
+
+      Debug.print("  V.mag=");
+      Debug.print(voltageMagnitude, 6);
+
+      Debug.print("  V.phase=");
+      Debug.println(voltagePhase, 3);
+    }
+    //
+    // Compare adjacent usable V-PGA ranges.
+    //
+    // The voltage phasors have already been normalized for their scalar PGA
+    // gains and rotated into the common current-channel phase reference.
+    // Their complex ratio therefore describes the residual magnitude and
+    // phase difference between the two PGA paths.
+    //
+    static const LCRPGAGain lowerGains[] = {
+      LCR_PGA_GAIN_1,
+      LCR_PGA_GAIN_5,
+      LCR_PGA_GAIN_25
+    };
+
+    static const LCRPGAGain upperGains[] = {
+      LCR_PGA_GAIN_5,
+      LCR_PGA_GAIN_25,
+      LCR_PGA_GAIN_101
+    };
+
+    for (uint8_t pairIndex = 0;
+         pairIndex < 3;
+         pairIndex++) {
+
+      LCRPGAGain lowerGain =
+        lowerGains[pairIndex];
+
+      LCRPGAGain upperGain =
+        upperGains[pairIndex];
+
+      Debug.print("PAIR ");
+      Debug.print(getLCRPGAGainLabel(lowerGain));
+      Debug.print(" -> ");
+      Debug.print(getLCRPGAGainLabel(upperGain));
+
+      if (!gainValid[lowerGain] ||
+          !gainValid[upperGain]) {
+
+        Debug.println("  UNAVAILABLE");
+        continue;
+      }
+
+      // Multiplying the upper-gain phasor by this complex value makes it
+      // equivalent to the adjacent lower-gain phasor.
+      LCRPhasor correction =
+        divideLCRPhasor(
+          gainVoltage[lowerGain],
+          gainVoltage[upperGain]
+        );
+
+      lcrVoltagePgaPairCorrection[f][pairIndex].correction = correction;
+      lcrVoltagePgaPairCorrection[f][pairIndex].valid = true;
+
+      Debug.print("  re=");
+      Debug.print(correction.re, 6);
+
+      Debug.print("  im=");
+      Debug.print(correction.im, 6);
+
+      Debug.print("  mag=");
+      Debug.print(
+        magnitudeLCRPhasor(correction),
+        6
+      );
+
+      Debug.print("  phase=");
+      Debug.print(
+        phaseLCRPhasor(correction),
+        3
+      );
+
+      Debug.println(" deg");
+    }
+
+    // Update both Calibration displays after completing this frequency anchor.
+    lcrPgaCharacterizationProgress = f + 1;
+    drawLCRCalibration();
+    publishLCRWebUIState();
+  }
+
+  Debug.println();
+  Debug.println("=== STORED V-PGA CORRECTIONS ===");
+
+  for (uint8_t f = 0; f < LCR_FREQUENCY_CALIBRATION_COUNT; f++) {
+    Debug.print("FREQ ");
+    Debug.print(lcrFrequencyCalibration[f].frequency);
+    Debug.println(" Hz");
+
+    for (uint8_t pair = 0; pair < LCR_PGA_PAIR_COUNT; pair++) {
+      const LCRPGACorrection &stored =
+        lcrVoltagePgaPairCorrection[f][pair];
+
+      Debug.print("  PAIR ");
+      Debug.print(pair);
+      Debug.print("  valid=");
+      Debug.print(stored.valid ? "yes" : "no");
+
+      if (stored.valid) {
+        Debug.print("  re=");
+        Debug.print(stored.correction.re, 6);
+        Debug.print("  im=");
+        Debug.print(stored.correction.im, 6);
+      }
+
+      Debug.println();
+    }
+  }
+
+  Debug.println("=== END STORED V-PGA CORRECTIONS ===");
+
+  selectLCRVoltagePGAGain(savedVoltageGain);
+  selectLCRCurrentPGAGain(savedCurrentGain);
+
+  Debug.println();
+
+  Debug.println();
+  Debug.println("=== CHAINED V-PGA CORRECTIONS ===");
+
+  static const LCRPGAGain testGains[] = {
+    LCR_PGA_GAIN_1,
+    LCR_PGA_GAIN_5,
+    LCR_PGA_GAIN_25,
+    LCR_PGA_GAIN_101
+  };
+
+  for (uint8_t f = 0; f < LCR_FREQUENCY_CALIBRATION_COUNT; f++) {
+    uint32_t frequency = lcrFrequencyCalibration[f].frequency;
+
+    Debug.print("FREQ ");
+    Debug.print(frequency);
+    Debug.println(" Hz");
+
+    for (uint8_t g = 0; g < LCR_PGA_GAIN_COUNT; g++) {
+      LCRPhasor correction;
+
+      bool valid =
+        getLCRVoltagePGACorrection(frequency, testGains[g], correction);
+
+      Debug.print("  PGA ");
+      Debug.print(getLCRPGAGainLabel(testGains[g]));
+
+      if (!valid) {
+        Debug.println("  unavailable");
+        continue;
+      }
+
+      Debug.print("  re=");
+      Debug.print(correction.re, 6);
+      Debug.print("  im=");
+      Debug.print(correction.im, 6);
+      Debug.print("  mag=");
+      Debug.print(magnitudeLCRPhasor(correction), 6);
+      Debug.print("  phase=");
+      Debug.print(phaseLCRPhasor(correction), 3);
+      Debug.println(" deg");
+    }
+  }
+
+  Debug.println("=== END LCR V-PGA CHARACTERIZATION ===");
+  Debug.println();
+
+  lcrPgaCharacterizationActive = false;
+  lcrPgaCharacterizationValid = true;
+}
+
+
 // Compare ADC0 and ADC1 when both channels are connected to the same signal.
 // This isolates ADC channel gain and timing errors from the LCR divider.
 void printLCRChannelMatchTest(uint32_t frequency)
@@ -3700,9 +5936,9 @@ void printLCRChannelMatchTest(uint32_t frequency)
   LCRCapturePlan plan;
 
   if (!captureLCRRawTest(frequency, plan)) {
-    Serial.print("MATCH ");
-    Serial.print(frequency);
-    Serial.println(" Hz  ADC_ERR");
+    Debug.print("MATCH ");
+    Debug.print(frequency);
+    Debug.println(" Hz  ADC_ERR");
     return;
   }
 
@@ -3737,39 +5973,40 @@ void printLCRChannelMatchTest(uint32_t frequency)
       phaseLCRPhasor(adc1Corrected) - phaseLCRPhasor(adc0)
     );
 
-  Serial.print("MATCH ");
-  Serial.print(frequency);
-  Serial.print(" Hz  ratio=");
+  Debug.print("MATCH ");
+  Debug.print(frequency);
+  Debug.print(" Hz  ratio=");
 
   if (amp0 > 0.0f)
-    Serial.print(amp1 / amp0, 4);
+    Debug.print(amp1 / amp0, 4);
   else
-    Serial.print("ERR");
+    Debug.print("ERR");
 
-  Serial.print("  raw=");
-  Serial.print(rawPhase, 3);
-  Serial.print(" deg  predicted=");
-  Serial.print(360.0f * frequency * skewSeconds * LCR_PHASOR_CONJ, 3);
-  Serial.print(" deg  corrected=");
-  Serial.print(correctedPhase, 3);
-  Serial.print("  prog=");
-  Serial.print(plan.aggregateSampleRate / 1000.0f, 1);
-  Serial.print("k  meas=");
-  Serial.print(plan.measuredAggregateRate / 1000.0f, 1);
-  Serial.print("k");
-  Serial.print(" deg  fs=");
-  Serial.print(plan.measuredChannelRate / 1000.0f, 1);
-  Serial.print(" kS/s  spc=");
-  Serial.println(plan.measuredSamplesPerCycle, 2);
+  Debug.print("  raw=");
+  Debug.print(rawPhase, 3);
+  Debug.print(" deg  predicted=");
+  Debug.print(360.0f * frequency * skewSeconds * LCR_PHASOR_CONJ, 3);
+  Debug.print(" deg  corrected=");
+  Debug.print(correctedPhase, 3);
+  Debug.print("  prog=");
+  Debug.print(plan.aggregateSampleRate / 1000.0f, 1);
+  Debug.print("k  meas=");
+  Debug.print(plan.measuredAggregateRate / 1000.0f, 1);
+  Debug.print("k");
+  Debug.print(" deg  fs=");
+  Debug.print(plan.measuredChannelRate / 1000.0f, 1);
+  Debug.print(" kS/s  spc=");
+  Debug.println(plan.measuredSamplesPerCycle, 2);
 }
 
 
 // Acquire one hardware record and calculate complex DUT impedance from the
 // de-skewed I_MEAS and V_MEAS phasors using the four-wire Kelvin frontend.
-bool measureLCRHardwareImpedance(uint32_t frequency,
-                                 float feedbackResistance,
-                                 LCRPhasor &impedance,
-                                 LCRCaptureQuality &quality)
+bool measureLCRHardwareImpedance( uint32_t frequency,
+                                  float feedbackResistance,
+                                  LCRPhasor &impedance,
+                                  LCRCaptureQuality &quality,
+                                  LCRCalibrationPhasors *calPhasors)
 {
   LCRCapturePlan plan;
 
@@ -3854,6 +6091,32 @@ bool measureLCRHardwareImpedance(uint32_t frequency,
   quality.current.amplitude = lcrPhasorAmplitude(vI, n);
   quality.voltage.amplitude = lcrPhasorAmplitude(vV, n);
 
+#if LCR_CAPTURE_DEBUG
+  Debug.print("LCR SIGNAL: f=");
+  Debug.print(frequency);
+
+  Debug.print("  V-PGA=");
+  Debug.print(getLCRPGAGainLabel(lcrSettings.voltagePgaGain));
+
+  Debug.print("  Iamp=");
+  Debug.print(quality.current.amplitude, 2);
+
+  Debug.print("  Imin=");
+  Debug.print(quality.current.minimum);
+
+  Debug.print("  Imax=");
+  Debug.print(quality.current.maximum);
+
+  Debug.print("  Vamp=");
+  Debug.print(quality.voltage.amplitude, 2);
+
+  Debug.print("  Vmin=");
+  Debug.print(quality.voltage.minimum);
+
+  Debug.print("  Vmax=");
+  Debug.println(quality.voltage.maximum);
+#endif
+
   // Undo the inversion and attenuation introduced by the GP26 and GP27
   // ADC-conditioning stages.
   vI = scaleLCRPhasor(vI, LCR_I_MEAS_CORRECTION);
@@ -3862,21 +6125,11 @@ bool measureLCRHardwareImpedance(uint32_t frequency,
   // Normalize both measurement phasors back to their respective PGA inputs.
   // This keeps the impedance calculation independent of the selected
   // current and voltage PGA gains.
-  float currentPgaGain =
-    getLCRPGAGainValue(lcrSettings.currentPgaGain);
+  float currentPgaGain = getLCRPGAGainValue(lcrSettings.currentPgaGain);
+  float voltagePgaGain = getLCRPGAGainValue(lcrSettings.voltagePgaGain);
 
-  float voltagePgaGain =
-    getLCRPGAGainValue(lcrSettings.voltagePgaGain);
-
-  vI = scaleLCRPhasor(
-    vI,
-    1.0f / currentPgaGain
-  );
-
-  vV = scaleLCRPhasor(
-    vV,
-    1.0f / voltagePgaGain
-  );
+  vI = scaleLCRPhasor( vI, 1.0f / currentPgaGain);
+  vV = scaleLCRPhasor(vV, 1.0f / voltagePgaGain);
 
   // ADC1/V_MEAS is sampled one aggregate conversion after ADC0/I_MEAS.
   float skewSeconds = 1.0f / plan.aggregateSampleRate;
@@ -3884,6 +6137,56 @@ bool measureLCRHardwareImpedance(uint32_t frequency,
     2.0f * PI * frequency * skewSeconds * LCR_PHASOR_CONJ;
 
   vV = rotateLCRPhasor(vV, -skewRadians);
+
+  // Correct the residual frequency-dependent magnitude and phase response of
+  // the selected voltage PGA. Scalar PGA gain has already been normalized
+  // above, and ADC channel skew has already been removed.
+  //
+  // If no characterized correction is available, preserve the existing
+  // measurement behavior rather than failing the hardware acquisition.
+  if (!lcrPgaCharacterizationActive &&
+      lcrSettings.voltagePgaGain != LCR_PGA_GAIN_1) {
+
+    LCRPhasor pgaCorrection;
+
+    if (getLCRVoltagePGACorrection(
+          frequency,
+          lcrSettings.voltagePgaGain,
+          pgaCorrection)) {
+
+      LCRPhasor voltageBeforeCorrection = vV;
+
+      LCRPhasor correctedVoltage = {
+        vV.re * pgaCorrection.re - vV.im * pgaCorrection.im,
+        vV.re * pgaCorrection.im + vV.im * pgaCorrection.re
+      };
+
+      vV = correctedVoltage;
+
+#if LCR_CALIBRATION_DEBUG
+      Debug.print("LCR V-PGA correction: ");
+      Debug.print(getLCRPGAGainLabel(lcrSettings.voltagePgaGain));
+      Debug.print("  f=");
+      Debug.print(frequency);
+      Debug.print("  Kmag=");
+      Debug.print(magnitudeLCRPhasor(pgaCorrection), 6);
+      Debug.print("  Kphase=");
+      Debug.print(phaseLCRPhasor(pgaCorrection), 3);
+      Debug.print("  Vphase before=");
+      Debug.print(phaseLCRPhasor(voltageBeforeCorrection), 3);
+      Debug.print("  after=");
+      Debug.println(phaseLCRPhasor(vV), 3);
+#endif
+    }
+  }
+
+  // Give calibration diagnostics access to the corrected measurement
+  // phasors before V/I division. This avoids making OPEN calibration depend
+  // on an unstable division by an I_MEAS phasor near the noise floor.
+  if (calPhasors != nullptr) {
+    calPhasors->current = vI;
+    calPhasors->voltage = vV;
+  }
 
 #if LCR_CAPTURE_DEBUG
   Debug.print("LCR I_MEAS amplitude: ");
@@ -4034,6 +6337,24 @@ void selectLCRVoltagePGAGain(LCRPGAGain gain)
 
 #if LCR_CAPTURE_DEBUG
   Debug.print("LCR V PGA: ");
+  Debug.println(getLCRPGAGainLabel(gain));
+#endif
+}
+
+
+// Select the current-measurement PGA gain and keep the active LCR settings
+// synchronized with the physical mux state.
+//
+// Measurement processing uses lcrSettings.currentPgaGain to normalize the
+// captured current phasor back to the PGA input, so the software state must
+// always follow the actual hardware selection.
+void selectLCRCurrentPGAGain(LCRPGAGain gain)
+{
+  lcrSettings.currentPgaGain = gain;
+  setLCRCurrentPGAGain(gain);
+
+#if LCR_CAPTURE_DEBUG
+  Debug.print("LCR I PGA: ");
   Debug.println(getLCRPGAGainLabel(gain));
 #endif
 }
@@ -4832,6 +7153,9 @@ void calculateSweepPlotSelectorLayout()
 
 
 // Calculate interactive row geometry for the Settings tab.
+//
+// Rref and voltage-PGA mode controls share the same Auto/Manual layout.
+// Current PGA remains manually controlled and therefore needs no buttons.
 void calculateSettingsLayout()
 {
   const LCRRect &content = lcrLayout.content;
@@ -4847,24 +7171,52 @@ void calculateSettingsLayout()
     };
   }
 
-  // Range-mode controls occupy the right half of the first Settings row.
-  const LCRRect &row = lcrLayout.settingsRows[0];
+  int16_t buttonWidth = content.w / 4;
 
-  int16_t buttonX = row.x + row.w / 2;
-  int16_t buttonWidth = row.w / 4;
+  //
+  // Rref Auto / Manual controls
+  //
+
+  const LCRRect &rangeRow = lcrLayout.settingsRows[0];
+
+  int16_t rangeButtonX =
+    rangeRow.x + rangeRow.w / 2;
 
   lcrLayout.rangeModeButtons[0] = {
-    buttonX,
-    row.y,
+    rangeButtonX,
+    rangeRow.y,
     buttonWidth,
-    row.h
+    rangeRow.h
   };
 
   lcrLayout.rangeModeButtons[1] = {
-    static_cast<int16_t>(buttonX + buttonWidth),
-    row.y,
+    static_cast<int16_t>(rangeButtonX + buttonWidth),
+    rangeRow.y,
     buttonWidth,
-    row.h
+    rangeRow.h
+  };
+
+  //
+  // Voltage-PGA Auto / Manual controls
+  //
+
+  const LCRRect &voltageRow = lcrLayout.settingsRows[1];
+
+  int16_t voltageButtonX =
+    voltageRow.x + voltageRow.w / 2;
+
+  lcrLayout.voltagePgaModeButtons[0] = {
+    voltageButtonX,
+    voltageRow.y,
+    buttonWidth,
+    voltageRow.h
+  };
+
+  lcrLayout.voltagePgaModeButtons[1] = {
+    static_cast<int16_t>(voltageButtonX + buttonWidth),
+    voltageRow.y,
+    buttonWidth,
+    voltageRow.h
   };
 }
 
@@ -4882,6 +7234,8 @@ void initializeLCR()
   pinMode(LCR_PGA_V_B_PIN, OUTPUT);
   pinMode(LCR_PGA_I_A_PIN, OUTPUT);
   pinMode(LCR_PGA_I_B_PIN, OUTPUT);
+
+  clearLCRVoltagePGACorrections();
 
   // Begin with both measurement PGAs at unity gain. This preserves the
   // existing measurement model while giving the MAX4052s a defined state.
@@ -5243,10 +7597,13 @@ void handleLCRFrequencySelectorTouch(uint16_t x, uint16_t y)
 }
 
 
-// Handle touch input while the Measure More menu is displayed.
+// Handle controls on the Measure More selector.
+//
+// Current PGA is always manually selectable. Voltage PGA is selectable only
+// when Settings gives manual ownership to the user.
 void handleLCRMoreSelectorTouch(uint16_t x, uint16_t y)
 {
-  // Current-measurement PGA.
+  // Current-measurement PGA is currently always manual.
   if (pointInLCRRect(x, y, lcrLayout.morePresets[0])) {
     lcrPGATarget = LCR_PGA_TARGET_CURRENT;
     lcrUIState = LCR_UI_PGA_SELECT;
@@ -5256,8 +7613,11 @@ void handleLCRMoreSelectorTouch(uint16_t x, uint16_t y)
     return;
   }
 
-  // Voltage-measurement PGA.
+  // Voltage-measurement PGA can be edited only in Manual mode.
   if (pointInLCRRect(x, y, lcrLayout.morePresets[1])) {
+    if (lcrSettings.autoVoltagePga)
+      return;
+
     lcrPGATarget = LCR_PGA_TARGET_VOLTAGE;
     lcrUIState = LCR_UI_PGA_SELECT;
 
@@ -5289,12 +7649,12 @@ void handleLCRPGASelectorTouch(uint16_t x, uint16_t y)
 
     LCRPGAGain gain = static_cast<LCRPGAGain>(i);
 
+    // Apply the manual selection through the shared wrappers so software
+    // configuration and physical PGA mux state remain synchronized.
     if (lcrPGATarget == LCR_PGA_TARGET_CURRENT) {
-      lcrSettings.currentPgaGain = gain;
-      setLCRCurrentPGAGain(gain);
+      selectLCRCurrentPGAGain(gain);
     } else {
-      lcrSettings.voltagePgaGain = gain;
-      setLCRVoltagePGAGain(gain);
+      selectLCRVoltagePGAGain(gain);
     }
 
     // Publish the changed PGA state immediately so the browser front panel
@@ -5479,18 +7839,166 @@ void handleLCRSweepResultsTouch(uint16_t x, uint16_t y)
 }
 
 
+// Handle V-PGA characterization and runtime Open/Short/Load calibration.
+//
+// Capture also performs recapture. Re-characterizing the V-PGA invalidates
+// all working O/S/L data because those captures depend on the PGA correction.
+// Re-capturing one O/S/L standard invalidates only the calculated calibration.
+void handleLCRCalibrationTouch(uint16_t x, uint16_t y)
+{
+  // Edit the known resistance of the user's LOAD standard.
+  if (pointInLCRRect(x, y, getLCRCalibrationButton(0))) {
+    openLCRCalibrationLoadEditor();
+    return;
+  }
+
+  // Characterize or re-characterize the voltage PGA.
+  if (pointInLCRRect(x, y, getLCRCalibrationButton(1))) {
+    if (lcrPgaCharacterizationActive)
+      return;
+
+    lcrPgaCharacterizationValid = false;
+    lcrRuntimeCalibrationValid = false;
+
+    clearLCRCalibrationStandard(lcrCalibrationOpen);
+    clearLCRCalibrationStandard(lcrCalibrationShort);
+    clearLCRCalibrationStandard(lcrCalibrationLoad);
+
+    drawLCRCalibration();
+
+    runLCRPGACharacterizationTest();
+
+    drawLCRCalibration();
+    return;
+  }
+
+  // O/S/L depends on a completed voltage-PGA characterization.
+  if (!lcrPgaCharacterizationValid)
+    return;
+
+  // OPEN Capture / Recapture
+  if (pointInLCRRect(x, y, getLCRCalibrationButton(2))) {
+    clearLCRCalibrationStandard(lcrCalibrationOpen);
+
+    lcrCalibrationOpen.state = LCR_CAL_CAPTURE_CAPTURING;
+    drawLCRCalibration();
+
+    captureLCRCalibrationStandard(
+      LCR_CAL_STANDARD_OPEN,
+      lcrCalibrationOpen
+    );
+
+    drawLCRCalibration();
+    return;
+  }
+
+  // SHORT Capture / Recapture
+  if (pointInLCRRect(x, y, getLCRCalibrationButton(3))) {
+    clearLCRCalibrationStandard(lcrCalibrationShort);
+
+    lcrCalibrationShort.state = LCR_CAL_CAPTURE_CAPTURING;
+    drawLCRCalibration();
+
+    captureLCRCalibrationStandard(
+      LCR_CAL_STANDARD_SHORT,
+      lcrCalibrationShort
+    );
+
+    Debug.print("SHORT state after capture: ");
+    Debug.println((int)lcrCalibrationShort.state);
+
+    drawLCRCalibration();
+
+    Debug.print("SHORT state after redraw: ");
+    Debug.println((int)lcrCalibrationShort.state);
+    return;
+  }
+
+  // LOAD Capture / Recapture
+  if (pointInLCRRect(x, y, getLCRCalibrationButton(4))) {
+    clearLCRCalibrationStandard(lcrCalibrationLoad);
+
+    lcrCalibrationLoad.state = LCR_CAL_CAPTURE_CAPTURING;
+    drawLCRCalibration();
+
+    captureLCRCalibrationStandard(
+      LCR_CAL_STANDARD_LOAD,
+      lcrCalibrationLoad
+    );
+
+    drawLCRCalibration();
+    return;
+  }
+
+  // Save calculates the working calibration and persists the complete
+  // V-PGA and O/S/L calibration only after calculation succeeds.
+  if (pointInLCRRect(x, y, getLCRCalibrationButton(5))) {
+    if (lcrCalibrationOpen.state != LCR_CAL_CAPTURE_VALID ||
+        lcrCalibrationShort.state != LCR_CAL_CAPTURE_VALID ||
+        lcrCalibrationLoad.state != LCR_CAL_CAPTURE_VALID) {
+      return;
+    }
+
+    if (calculateLCRCalibration()) {
+      if (saveLCRCalibration()) {
+#if LCR_CALIBRATION_DEBUG
+        Debug.println("LCR Save: calibration saved");
+#endif
+      }
+      else {
+#if LCR_CALIBRATION_DEBUG
+        Debug.println("LCR Save: EEPROM save FAILED");
+#endif
+      }
+
+      drawLCRCalibration();
+      lcrDisplayDirty = true;
+    }
+
+    return;
+  }
+}
+
+
 // Handle direct controls on the Settings tab.
+//
+// Rref and voltage PGA have independent Auto/Manual ownership. Current PGA
+// remains manually selected because no current-PGA autoranging exists yet.
 void handleLCRSettingsTouch(uint16_t x, uint16_t y)
 {
+  //
+  // Rref selection mode
+  //
+
   if (pointInLCRRect(x, y, lcrLayout.rangeModeButtons[0])) {
     lcrSettings.autoRange = true;
     drawLCRSettings();
+    publishLCRWebUIState();
     return;
   }
 
   if (pointInLCRRect(x, y, lcrLayout.rangeModeButtons[1])) {
     lcrSettings.autoRange = false;
     drawLCRSettings();
+    publishLCRWebUIState();
+    return;
+  }
+
+  //
+  // Voltage-PGA selection mode
+  //
+
+  if (pointInLCRRect(x, y, lcrLayout.voltagePgaModeButtons[0])) {
+    lcrSettings.autoVoltagePga = true;
+    drawLCRSettings();
+    publishLCRWebUIState();
+    return;
+  }
+
+  if (pointInLCRRect(x, y, lcrLayout.voltagePgaModeButtons[1])) {
+    lcrSettings.autoVoltagePga = false;
+    drawLCRSettings();
+    publishLCRWebUIState();
     return;
   }
 }
@@ -6212,6 +8720,19 @@ void drawLCRSelectorButton(const LCRRect &rect,
   else
     color = TXTCOLOR;
 
+  // Clear the complete button before redrawing it. Selector labels and states
+  // can change dynamically, so this prevents pixels from a previous longer
+  // label or highlighted state from remaining visible.
+  display.fillRect(
+    rect.x,
+    rect.y,
+    rect.w,
+    rect.h,
+    BGCOLOR
+  );
+
+  display.drawRect(rect.x, rect.y, rect.w, rect.h, color);
+
   display.drawRect( rect.x, rect.y, rect.w, rect.h, color);
 
   display.setTextSize(1);
@@ -6403,7 +8924,6 @@ void drawLCRSweepDensitySelector()
     false
   );
 }
-
 
 
 // Draw the interactive Sweep action footer used by Sweep Setup.
@@ -6676,24 +9196,32 @@ void drawLCRSweepResults()
 }
 
 
-// Draw analyzer-wide configuration controls.
+// Draw LCR analyzer configuration controls.
+//
+// Rref and voltage PGA each have independent Auto/Manual ownership. Current
+// PGA is currently manual-only because no current-PGA autoranger exists.
 void drawLCRSettings()
 {
-  const LCRRect &row = lcrLayout.settingsRows[0];
-
-  display.setTextSize(1);
-  display.setTextColor(TXTCOLOR, BGCOLOR);
-
-  display.setCursor(
-    row.x + 8,
-    row.y + row.h / 2 - 4
-  );
-  display.print("RRef Select Mode");
-
   const char *labels[] = {
     "Auto",
     "Manual"
   };
+
+  display.setTextSize(1);
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+
+  //
+  // Rref selection mode
+  //
+
+  const LCRRect &rangeRow = lcrLayout.settingsRows[0];
+
+  display.setCursor(
+    rangeRow.x + 8,
+    rangeRow.y + rangeRow.h / 2 - 4
+  );
+
+  display.print("RRef Select Mode");
 
   for (uint8_t i = 0; i < 2; i++) {
     const LCRRect &button = lcrLayout.rangeModeButtons[i];
@@ -6702,8 +9230,6 @@ void drawLCRSettings()
       (i == 0 && lcrSettings.autoRange) ||
       (i == 1 && !lcrSettings.autoRange);
 
-    // Clear the complete button area so a previously selected outline
-    // does not remain when the Range Mode selection changes.
     display.fillRect(
       button.x,
       button.y + 4,
@@ -6714,7 +9240,6 @@ void drawLCRSettings()
 
     uint16_t color = selected ? TFT_CYAN : TXTCOLOR;
 
-    // Only outline the currently selected option.
     if (selected) {
       display.drawRect(
         button.x,
@@ -6736,6 +9261,88 @@ void drawLCRSettings()
 
     display.print(labels[i]);
   }
+
+  //
+  // Voltage-PGA selection mode
+  //
+
+  const LCRRect &voltageRow = lcrLayout.settingsRows[1];
+
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+
+  display.setCursor(
+    voltageRow.x + 8,
+    voltageRow.y + voltageRow.h / 2 - 4
+  );
+
+  display.print("V-PGA Select Mode");
+
+  for (uint8_t i = 0; i < 2; i++) {
+    const LCRRect &button =
+      lcrLayout.voltagePgaModeButtons[i];
+
+    bool selected =
+      (i == 0 && lcrSettings.autoVoltagePga) ||
+      (i == 1 && !lcrSettings.autoVoltagePga);
+
+    display.fillRect(
+      button.x,
+      button.y + 4,
+      button.w,
+      button.h - 8,
+      BGCOLOR
+    );
+
+    uint16_t color = selected ? TFT_CYAN : TXTCOLOR;
+
+    if (selected) {
+      display.drawRect(
+        button.x,
+        button.y + 4,
+        button.w,
+        button.h - 8,
+        TFT_CYAN
+      );
+    }
+
+    display.setTextColor(color, BGCOLOR);
+
+    int16_t textWidth = strlen(labels[i]) * 6;
+
+    display.setCursor(
+      button.x + (button.w - textWidth) / 2,
+      button.y + button.h / 2 - 4
+    );
+
+    display.print(labels[i]);
+  }
+
+  //
+  // Current-PGA selection mode
+  //
+
+  const LCRRect &currentRow = lcrLayout.settingsRows[2];
+
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+
+  display.setCursor(
+    currentRow.x + 8,
+    currentRow.y + currentRow.h / 2 - 4
+  );
+
+  display.print("I-PGA Select Mode");
+
+  const char *manualLabel = "Manual";
+  int16_t manualWidth = strlen(manualLabel) * 6;
+
+  display.setTextColor(TFT_CYAN, BGCOLOR);
+
+  display.setCursor(
+    currentRow.x + currentRow.w - manualWidth - 8,
+    currentRow.y + currentRow.h / 2 - 4
+  );
+
+  display.print(manualLabel);
 
   display.setTextColor(TXTCOLOR, BGCOLOR);
 }
@@ -7097,22 +9704,39 @@ void drawLCRMoreSelector()
 
   // Show the active PGA gains directly in the More menu so their current
   // settings are visible without opening either gain selector.
-  snprintf(currentLabel, sizeof(currentLabel), "I-Gain: %.0fx",
-           getLCRPGAGainValue(lcrSettings.currentPgaGain));
+  snprintf(
+    currentLabel,
+    sizeof(currentLabel),
+    "I-Gain: %s",
+    getLCRPGAGainLabel(lcrSettings.currentPgaGain)
+  );
 
-  snprintf(voltageLabel, sizeof(voltageLabel), "V-Gain: %.0fx",
-           getLCRPGAGainValue(lcrSettings.voltagePgaGain));
+  snprintf(
+    voltageLabel,
+    sizeof(voltageLabel),
+    "V-Gain: %s",
+    getLCRPGAGainLabel(lcrSettings.voltagePgaGain)
+  );
+
+  // Each PGA control is independently enabled according to who currently
+  // owns its gain selection. Current PGA remains manual-only for now.
+  bool currentPgaEditable = true;
+  bool voltagePgaEditable = !lcrSettings.autoVoltagePga;
 
   drawLCRSelectorButton(
     lcrLayout.morePresets[0],
     currentLabel,
-    false
+    false,
+    currentPgaEditable
   );
 
+  // Automatic V-PGA owns the voltage gain when enabled. The current
+  // automatic selection remains visible, but manual editing is disabled.
   drawLCRSelectorButton(
     lcrLayout.morePresets[1],
     voltageLabel,
-    false
+    false,
+    voltagePgaEditable
   );
 
   drawLCRSelectorButton(
@@ -7295,6 +9919,255 @@ void returnToLCRMeasureScreen()
 }
 
 
+// Draw the state of one calibration-standard capture.
+//
+// EMPTY displays "---". During a multi-frequency acquisition the number of
+// completed anchors is shown so the user can see definite forward progress.
+// A completed standard is displayed prominently in green.
+void drawLCRCalibrationCaptureState(
+  int16_t x,
+  int16_t y,
+  const LCRCalibrationStandardCapture &capture)
+{
+  display.setTextSize(1);
+
+  switch (capture.state) {
+    case LCR_CAL_CAPTURE_CAPTURING:
+      display.setTextColor(HIGHCOLOR, BGCOLOR);
+
+      display.setCursor(x, y);
+      display.print(capture.completedPoints);
+      display.print("/");
+      display.print(LCR_FREQUENCY_CALIBRATION_COUNT);
+      break;
+
+    case LCR_CAL_CAPTURE_VALID:
+      display.setTextColor(TFT_GREEN, BGCOLOR);
+      display.setTextSize(2);
+
+      display.setCursor(x, y - 3);
+      display.print("OK");
+      break;
+
+    case LCR_CAL_CAPTURE_ERROR:
+      display.setTextColor(TFT_RED, BGCOLOR);
+
+      display.setCursor(x, y);
+      display.print("Error");
+      break;
+
+    default:
+      display.setTextColor(TXTCOLOR, BGCOLOR);
+
+      display.setCursor(x, y);
+      display.print("---");
+      break;
+  }
+
+  // Restore normal Calibration-screen text settings for subsequent fields.
+  display.setTextSize(1);
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+}
+
+
+// Draw the complete runtime calibration workflow.
+//
+// V-PGA characterization is performed first so O/S/L acquisition can select
+// and normalize the best usable voltage-PGA gain at every frequency anchor.
+void drawLCRCalibration()
+{
+  const LCRRect &content = lcrLayout.content;
+  constexpr int16_t CAL_Y_OFFSET = 4;
+
+  display.fillRect(
+    content.x,
+    content.y,
+    content.w,
+    content.h,
+    BGCOLOR
+  );
+
+  display.setTextSize(1);
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+
+  //
+  // Voltage-PGA characterization
+  //
+
+  display.setCursor(
+    content.x + 8,
+    content.y + CAL_Y_OFFSET + 11
+  );
+  display.print("V-PGA Characterize");
+
+  display.setCursor(
+    content.x + 142,
+    content.y + CAL_Y_OFFSET + 11
+  );
+
+  if (lcrPgaCharacterizationActive) {
+    display.setTextColor(HIGHCOLOR, BGCOLOR);
+    display.print(lcrPgaCharacterizationProgress);
+    display.print("/");
+    display.print(LCR_FREQUENCY_CALIBRATION_COUNT);
+  }
+  else if (lcrPgaCharacterizationValid) {
+    display.setTextColor(TFT_GREEN, BGCOLOR);
+    display.print("Ready");
+  }
+  else {
+    display.setTextColor(TXTCOLOR, BGCOLOR);
+    display.print("---");
+  }
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(1),
+    lcrPgaCharacterizationActive ? "Cancel" : "Capture",
+    false
+  );
+
+  //
+  // Calibration-standard captures
+  //
+
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+  display.setCursor(
+    content.x + 8,
+    content.y + CAL_Y_OFFSET + 47
+  );
+  display.print("Calibration Standards");
+
+  //
+  // OPEN
+  //
+
+  display.setCursor(
+    content.x + 8,
+    content.y + CAL_Y_OFFSET + 68
+  );
+  display.print("OPEN");
+
+  drawLCRCalibrationCaptureState(
+    content.x + 145,
+    content.y + CAL_Y_OFFSET + 68,
+    lcrCalibrationOpen
+  );
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(2),
+    lcrCalibrationOpen.state == LCR_CAL_CAPTURE_CAPTURING ?
+      "Cancel" : "Capture",
+    false,
+    lcrPgaCharacterizationValid
+  );
+
+  //
+  // SHORT
+  //
+
+  display.setCursor(
+    content.x + 8,
+    content.y + CAL_Y_OFFSET + 106
+  );
+  display.print("SHORT");
+
+  drawLCRCalibrationCaptureState(
+    content.x + 145,
+    content.y + CAL_Y_OFFSET + 106,
+    lcrCalibrationShort
+  );
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(3),
+    lcrCalibrationShort.state == LCR_CAL_CAPTURE_CAPTURING ?
+      "Cancel" : "Capture",
+    false,
+    lcrPgaCharacterizationValid
+  );
+
+  //
+  // LOAD
+  //
+
+  display.setCursor(
+    content.x + 8,
+    content.y + CAL_Y_OFFSET + 144
+  );
+  display.print("LOAD");
+
+  //
+  // The known LOAD resistance is displayed directly on the LOAD standard
+  // row. Touching the value opens the existing LOAD-value editor.
+  //
+
+  LCRFormattedValue formatted;
+
+  if (lcrCalibrationLoadResistance >= 1000000.0f) {
+    formatted = formatEngineeringValue(
+      lcrCalibrationLoadResistance,
+      1.0e-6f,
+      "MOhm",
+      3
+    );
+  }
+  else if (lcrCalibrationLoadResistance >= 1000.0f) {
+    formatted = formatEngineeringValue(
+      lcrCalibrationLoadResistance,
+      1.0e-3f,
+      "kOhm",
+      3
+    );
+  }
+  else {
+    formatted = formatEngineeringValue(
+      lcrCalibrationLoadResistance,
+      1.0f,
+      "Ohm",
+      2
+    );
+  }
+
+  display.setTextColor(HIGHCOLOR, BGCOLOR);
+  display.setCursor(
+    content.x + 48,
+    content.y + CAL_Y_OFFSET + 144
+  );
+  display.print(formatted.value);
+  display.print(" ");
+  display.print(formatted.unit);
+
+  drawLCRCalibrationCaptureState(
+    content.x + 145,
+    content.y + CAL_Y_OFFSET + 144,
+    lcrCalibrationLoad
+  );
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(4),
+    lcrCalibrationLoad.state == LCR_CAL_CAPTURE_CAPTURING ?
+      "Cancel" : "Capture",
+    false,
+    lcrPgaCharacterizationValid
+  );
+
+  //
+  // Save
+  //
+
+  bool ready =
+    lcrPgaCharacterizationValid &&
+    lcrCalibrationOpen.state == LCR_CAL_CAPTURE_VALID &&
+    lcrCalibrationShort.state == LCR_CAL_CAPTURE_VALID &&
+    lcrCalibrationLoad.state == LCR_CAL_CAPTURE_VALID;
+
+  drawLCRSelectorButton(
+    getLCRCalibrationButton(5),
+    lcrRuntimeCalibrationValid ? "Saved" : "Save",
+    lcrRuntimeCalibrationValid,
+    ready
+  );
+}
+
 
 // Draw the complete static LCR analyzer interface.
 // Common navigation is drawn first, followed by content belonging to the
@@ -7328,12 +10201,20 @@ void drawLCRScreen()
       }
       break;
 
-      case LCR_TAB_CALIBRATION:
-        break;
+    case LCR_TAB_CALIBRATION:
+      // NumberPad temporarily owns the complete display while the LOAD standard
+      // is being edited. Otherwise draw the normal Calibration screen.
+      if (lcrCalibrationEditingLoad &&
+          numberPadIsActive()) {
+        drawNumberPad();
+      } else {
+        drawLCRCalibration();
+      }
+      break;
 
-      case LCR_TAB_SETTINGS:
-        drawLCRSettings();
-        break;
+    case LCR_TAB_SETTINGS:
+      drawLCRSettings();
+      break;
   }
 }
 
