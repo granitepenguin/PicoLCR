@@ -3997,16 +3997,13 @@ void setup1() {
   }
 #endif
   // print out the IP address of the Raspberry Pi Pico W
-  Debug.print("WiFi Connected. IP = "); Debug.println(WiFi.localIP());
-//  Serial.print("WiFi Connected. GW = "); Serial.println(WiFi.gatewayIP());
-//  Serial.print("WiFi Connected. DNS = "); Serial.println(WiFi.dnsIP());
-
-  // Publish the active network address for the TFT About screen.
+  Debug.print("WiFi Connected. IP = ");
 #ifdef WIFI_ACCESS_POINT
   IPAddress activeIP = WiFi.softAPIP();
 #else
   IPAddress activeIP = WiFi.localIP();
 #endif
+  Debug.println(activeIP);
 
   char ipText[16];
 
