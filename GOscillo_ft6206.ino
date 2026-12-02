@@ -11,6 +11,19 @@
  * The max sampling rates are 4.3ksps with 2 channels and 8.6ksps with a channel.
  * Copyright (c) 2009, Noriaki Mitsunaga
  */
+/*
+ * Modified for PicoLCR, 2026.
+ * Modifications Copyright (C) 2026 David Rock
+ *
+ * PicoLCR is derived from RaspberryPiPicoWTFTOscilloscope:
+ * https://github.com/siliconvalley4066/RaspberryPiPicoWTFTOscilloscope
+ *
+ * This file is distributed as part of PicoLCR under the GNU General
+ * Public License, version 3. See LICENSE for the complete license terms.
+ *
+ * Existing upstream copyright and attribution notices are preserved below.
+ */
+
 
 //#define NOLCD
 

@@ -1,3 +1,15 @@
+/*
+ * PicoLCR
+ *
+ * Copyright (C) 2026 David Rock
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU General Public License as published by
+ * the Free Software Foundation, version 3.
+ *
+ * See LICENSE for the complete license terms.
+ */
+
 // LCR.ino
 //
 // LCR Instrument

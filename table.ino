@@ -1,3 +1,16 @@
+/*
+ * Modified for PicoLCR, 2026.
+ * Modifications Copyright (C) 2026 David Rock
+ *
+ * PicoLCR is derived from RaspberryPiPicoWTFTOscilloscope:
+ * https://github.com/siliconvalley4066/RaspberryPiPicoWTFTOscilloscope
+ *
+ * This file is distributed as part of PicoLCR under the GNU General
+ * Public License, version 3. See LICENSE for the complete license terms.
+ *
+ * Existing upstream copyright and attribution notices are preserved below.
+ */
+
 // table of 256 sine values / one sine period / stored in flash memory
 const unsigned char sine256[] PROGMEM = {
   127,130,133,136,139,143,146,149,152,155,158,161,164,167,170,173,176,178,181,184,187,190,192,195,198,200,203,205,208,210,212,215,217,219,221,223,225,227,229,231,233,234,236,238,239,240,

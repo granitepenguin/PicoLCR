@@ -1,3 +1,16 @@
+/*
+ * Modified for PicoLCR, 2026.
+ * Modifications Copyright (C) 2026 David Rock
+ *
+ * PicoLCR is derived from RaspberryPiPicoWTFTOscilloscope:
+ * https://github.com/siliconvalley4066/RaspberryPiPicoWTFTOscilloscope
+ *
+ * This file is distributed as part of PicoLCR under the GNU General
+ * Public License, version 3. See LICENSE for the complete license terms.
+ *
+ * Existing upstream copyright and attribution notices are preserved below.
+ */
+
 #if defined(ARDUINO_WAVESHARE_RP2040_ZERO)
 #define PWMPin 6
 #else
