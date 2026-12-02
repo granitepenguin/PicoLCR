@@ -1,0 +1,26 @@
+PicoLCR
+
+PicoLCR is a derivative work based on:
+
+RaspberryPiPicoWTFTOscilloscope
+https://github.com/siliconvalley4066/RaspberryPiPicoWTFTOscilloscope
+
+The upstream project is distributed under the GNU General Public License,
+version 3 (GPLv3).
+
+PicoLCR contains substantial modifications and additional functionality,
+including LCR/impedance measurement, calibration, sweep analysis, analog
+front-end control, and expanded TFT and web interfaces.
+
+PicoLCR modifications:
+Copyright (C) 2026 David Rock
+
+PicoLCR is distributed under the GNU General Public License, version 3.
+See the LICENSE file for the complete license terms.
+
+The upstream project itself contains or incorporates code credited to
+additional authors and projects. Existing copyright, attribution, and
+licensing notices in those source files are preserved.
+
+Third-party components retain their respective copyright and licensing
+terms.

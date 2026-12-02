@@ -2,6 +2,19 @@
    sin(x)/x interpolation for timebase magnification at x2, x5 and x10.
    Copyright (c) 2024, Siliconvalley4066
 */
+/*
+ * Modified for PicoLCR, 2026.
+ * Modifications Copyright (C) 2026 David Rock
+ *
+ * PicoLCR is derived from RaspberryPiPicoWTFTOscilloscope:
+ * https://github.com/siliconvalley4066/RaspberryPiPicoWTFTOscilloscope
+ *
+ * This file is distributed as part of PicoLCR under the GNU General
+ * Public License, version 3. See LICENSE for the complete license terms.
+ *
+ * Existing upstream copyright and attribution notices are preserved below.
+ */
+
 
 // line interpolation
 //const int16_t line40[40] = {4096, 3686, 3277, 2867, 2458, 2048, 1638, 1229, 819, 410,
