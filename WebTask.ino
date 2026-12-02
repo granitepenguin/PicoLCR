@@ -2889,6 +2889,166 @@ function drawLCRSettingsCanvas(message) {
     currentRow.y + currentRow.h / 2
   );
 
+  //
+  // About.
+  //
+
+  var aboutRow = rows[3];
+
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'left';
+
+  ctx.fillText(
+    'About',
+    aboutRow.x + 8,
+    aboutRow.y + aboutRow.h / 2
+  );
+
+  ctx.textAlign = 'right';
+
+  ctx.fillText(
+    'View',
+    aboutRow.x + aboutRow.w - 8,
+    aboutRow.y + aboutRow.h / 2
+  );
+
+  ctx.textAlign = 'left';
+}
+
+
+// Draw project, team, and network information to match the TFT About screen.
+function drawLCRAboutCanvas(message) {
+  var canvas = document.getElementById('lcr-canvas');
+
+  if (!canvas || !canvas.getContext)
+    return;
+
+  var ctx = canvas.getContext('2d');
+
+  var content = {
+    x: 0,
+    y: 33,
+    w: 320,
+    h: 179
+  };
+
+  var footer = {
+    x: 0,
+    y: 212,
+    w: 320,
+    h: 28
+  };
+
+  ctx.fillStyle = '#000000';
+  ctx.fillRect(content.x, content.y, content.w, content.h);
+  ctx.fillRect(footer.x, footer.y, footer.w, footer.h);
+
+  drawLCRHeaderAndTabs(ctx, 3);
+
+  ctx.font = '12px monospace';
+  ctx.textBaseline = 'middle';
+
+  //
+  // Project title.
+  //
+
+  ctx.fillStyle = '#ffffff';
+  ctx.textAlign = 'center';
+
+  ctx.fillText(
+    'PicoLCR',
+    content.x + content.w / 2,
+    content.y + 12
+  );
+
+  //
+  // Team.
+  //
+
+  ctx.fillStyle = '#00ffff';
+  ctx.textAlign = 'left';
+
+  ctx.fillText(
+    'ASU Capstone Team',
+    content.x + 8,
+    content.y + 32
+  );
+
+  ctx.fillStyle = '#ffffff';
+
+  ctx.fillText('Pennelope Suazo',   content.x + 8,   content.y + 50);
+  ctx.fillText('Alexander Martin',  content.x + 168, content.y + 50);
+
+  ctx.fillText('David Rock',        content.x + 8,   content.y + 66);
+  ctx.fillText('Traver Johnson',    content.x + 168, content.y + 66);
+
+  ctx.fillText('Chris Wadsworth',   content.x + 8,   content.y + 82);
+
+  //
+  // Team mentor.
+  //
+
+  ctx.fillStyle = '#00ffff';
+
+  ctx.fillText(
+    'Team Mentor',
+    content.x + 8,
+    content.y + 106
+  );
+
+  ctx.fillStyle = '#ffffff';
+
+  ctx.fillText(
+    'John Clayton',
+    content.x + 8,
+    content.y + 122
+  );
+
+  //
+  // Network address at the bottom.
+  //
+
+  ctx.fillStyle = '#00ffff';
+
+  ctx.fillText(
+    'IP:',
+    content.x + 8,
+    content.y + 150
+  );
+
+  ctx.fillStyle = '#ffffff';
+
+  ctx.fillText(
+    message.networkIPAddress || 'Not connected',
+    content.x + 32,
+    content.y + 150
+  );
+
+  //
+  // License.
+  //
+
+  ctx.textAlign = 'right';
+
+  ctx.fillText(
+    'GPLv3',
+    content.x + content.w - 8,
+    content.y + 150
+  );
+
+  //
+  // Back.
+  //
+
+  ctx.fillStyle = '#00ffff';
+  ctx.textAlign = 'center';
+
+  ctx.fillText(
+    'Back',
+    footer.x + footer.w / 2,
+    footer.y + footer.h / 2
+  );
+
   ctx.textAlign = 'left';
 }
 
@@ -2968,6 +3128,14 @@ function updateLCRUIState(message) {
   //
   if (message.uiState === 8) {
     drawLCRPGASelector(message);
+    return;
+  }
+
+  //
+  // Settings About screen.
+  //
+  if (message.uiState === 9) {
+    drawLCRAboutCanvas(message);
     return;
   }
 
@@ -3833,6 +4001,36 @@ void setup1() {
 //  Serial.print("WiFi Connected. GW = "); Serial.println(WiFi.gatewayIP());
 //  Serial.print("WiFi Connected. DNS = "); Serial.println(WiFi.dnsIP());
 
+  // Publish the active network address for the TFT About screen.
+#ifdef WIFI_ACCESS_POINT
+  IPAddress activeIP = WiFi.softAPIP();
+#else
+  IPAddress activeIP = WiFi.localIP();
+#endif
+
+  char ipText[16];
+
+  snprintf(
+    ipText,
+    sizeof(ipText),
+    "%u.%u.%u.%u",
+    activeIP[0],
+    activeIP[1],
+    activeIP[2],
+    activeIP[3]
+  );
+
+  for (uint8_t i = 0; i < sizeof(lcrNetworkIPAddress); i++) {
+    lcrNetworkIPAddress[i] = ipText[i];
+
+    if (ipText[i] == '\0')
+      break;
+  }
+
+  lcrNetworkIPAddress[
+    sizeof(lcrNetworkIPAddress) - 1
+  ] = '\0';
+
   if (MDNS.begin("picow")) {
     Serial.println("MDNS responder started");
   }
@@ -3936,6 +4134,26 @@ bool readLCRWebUIState(LCRWebUIState &snapshot)
   snapshot.sweepStepFrequency = lcrWebUIState.sweepStepFrequency;
   snapshot.sweepPointsPerDecade = lcrWebUIState.sweepPointsPerDecade;
   snapshot.sweepMeasurementCount = lcrWebUIState.sweepMeasurementCount;
+
+  //
+  // Copy Network Address info
+  //
+
+  for (uint8_t i = 0;
+       i < sizeof(snapshot.networkIPAddress);
+       i++) {
+
+    snapshot.networkIPAddress[i] =
+      lcrWebUIState.networkIPAddress[i];
+
+    if (lcrWebUIState.networkIPAddress[i] == '\0')
+      break;
+  }
+
+  snapshot.networkIPAddress[
+    sizeof(snapshot.networkIPAddress) - 1
+  ] = '\0';
+
 
   //
   // Copy Calibration-screen state.
@@ -4196,6 +4414,10 @@ void sendLCRWebUIState(const LCRWebUIState &state)
 
   message += ",\"pgaTarget\":";
   message += state.pgaTarget;
+
+  message += ",\"networkIPAddress\":\"";
+  message += state.networkIPAddress;
+  message += "\"";
 
   message += ",\"sweepStartFrequency\":";
   message += state.sweepStartFrequency;

@@ -445,6 +445,9 @@ struct LCRWebUIState
   // Identifies which PGA is being edited by the shared PGA selector.
   uint8_t pgaTarget;
 
+  // Active IPv4 address displayed by the Settings About screen.
+  char networkIPAddress[16];
+
   // Sweep Setup configuration.
   uint32_t sweepStartFrequency;
   uint32_t sweepStopFrequency;
@@ -557,7 +560,8 @@ enum LCRUIState
   LCR_UI_SWEEP_DENSITY_SELECT,
   LCR_UI_SWEEP_PLOT_SELECT,
   LCR_UI_MORE_SELECT,
-  LCR_UI_PGA_SELECT
+  LCR_UI_PGA_SELECT,
+  LCR_UI_ABOUT
 };
 
 extern LCRUIState lcrUIState;
@@ -981,6 +985,10 @@ void runLCRChannelMatchTest();
 void printLCRChannelMatchTest(uint32_t frequency);
 
 LCRCapturePlan calculateLCRCapturePlan(uint32_t frequency);
+
+// Active network address published by the networking core for display
+// on the LCR About screen.
+extern volatile char lcrNetworkIPAddress[16];
 
 // LCR analog-front-end control.
 

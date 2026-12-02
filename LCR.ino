@@ -543,6 +543,9 @@ LCRPGACorrection lcrVoltagePgaCorrection
 LCRPGACorrection lcrVoltagePgaPairCorrection
   [LCR_FREQUENCY_CALIBRATION_COUNT][LCR_PGA_PAIR_COUNT];
 
+// Active IPv4 address supplied by Core 1 after network initialization.
+volatile char lcrNetworkIPAddress[16] = "";
+
 // Open the reusable NumberPad to edit the LOAD calibration resistance.
 //
 // A fresh configuration is constructed from the current LOAD value so
@@ -637,6 +640,25 @@ void publishLCRWebUIState()
 
   lcrWebUIState.pgaTarget =
     static_cast<uint8_t>(lcrPGATarget);
+
+  //
+  // Publish network information for the About screen.
+  //
+
+  for (uint8_t i = 0;
+       i < sizeof(lcrWebUIState.networkIPAddress);
+       i++) {
+
+    lcrWebUIState.networkIPAddress[i] =
+      lcrNetworkIPAddress[i];
+
+    if (lcrNetworkIPAddress[i] == '\0')
+      break;
+  }
+
+  lcrWebUIState.networkIPAddress[
+    sizeof(lcrWebUIState.networkIPAddress) - 1
+  ] = '\0';
 
   lcrWebUIState.sweepStartFrequency = lcrSweepSettings.startFrequency;
   lcrWebUIState.sweepStopFrequency = lcrSweepSettings.stopFrequency;
@@ -4222,6 +4244,11 @@ void handleLCRInputTouch(uint16_t x, uint16_t y)
 
   if (lcrUIState == LCR_UI_SWEEP_PLOT_SELECT) {
     handleLCRSweepPlotSelectorTouch(x, y);
+    return;
+  }
+
+  if (lcrUIState == LCR_UI_ABOUT) {
+    handleLCRAboutTouch(x, y);
     return;
   }
 
@@ -8013,6 +8040,31 @@ void handleLCRSettingsTouch(uint16_t x, uint16_t y)
     publishLCRWebUIState();
     return;
   }
+
+  //
+  // About / network information
+  //
+
+  if (pointInLCRRect(x, y, lcrLayout.settingsRows[3])) {
+    lcrUIState = LCR_UI_ABOUT;
+    drawLCRScreen();
+    publishLCRWebUIState();
+    return;
+  }
+}
+
+
+// Handle touch input while the Settings About screen is displayed.
+//
+// About is informational, so its only control returns to the normal
+// Settings screen.
+void handleLCRAboutTouch(uint16_t x, uint16_t y)
+{
+  if (pointInLCRRect(x, y, lcrLayout.footer)) {
+    lcrUIState = LCR_UI_NORMAL;
+    drawLCRScreen();
+    publishLCRWebUIState();
+  }
 }
 
 
@@ -9356,6 +9408,31 @@ void drawLCRSettings()
 
   display.print(manualLabel);
 
+  //
+  // About / network information
+  //
+
+  const LCRRect &aboutRow = lcrLayout.settingsRows[3];
+
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+
+  display.setCursor(
+    aboutRow.x + 8,
+    aboutRow.y + aboutRow.h / 2 - 4
+  );
+
+  display.print("About");
+
+  const char *viewLabel = "View";
+  int16_t viewWidth = strlen(viewLabel) * 6;
+
+  display.setCursor(
+    aboutRow.x + aboutRow.w - viewWidth - 8,
+    aboutRow.y + aboutRow.h / 2 - 4
+  );
+
+  display.print(viewLabel);
+
   display.setTextColor(TXTCOLOR, BGCOLOR);
 }
 
@@ -10181,6 +10258,136 @@ void drawLCRCalibration()
 }
 
 
+// Draw project, team, and network information.
+//
+// The IP address is added separately once Core 1 publishes the active
+// network address to the LCR UI state.
+void drawLCRAbout()
+{
+  const LCRRect &content = lcrLayout.content;
+  const LCRRect &footer = lcrLayout.footer;
+
+  char ipAddress[16];
+
+  for (uint8_t i = 0; i < sizeof(ipAddress); i++) {
+    ipAddress[i] = lcrNetworkIPAddress[i];
+
+    if (ipAddress[i] == '\0')
+      break;
+  }
+
+  ipAddress[sizeof(ipAddress) - 1] = '\0';
+
+  display.fillRect(
+    content.x,
+    content.y,
+    content.w,
+    content.h,
+    BGCOLOR
+  );
+
+  display.fillRect(
+    footer.x,
+    footer.y,
+    footer.w,
+    footer.h,
+    BGCOLOR
+  );
+
+  display.setTextSize(1);
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+
+  //
+  // Project title
+  //
+
+  const char *title = "PicoLCR";
+  int16_t titleWidth = strlen(title) * 6;
+
+  display.setCursor(
+    content.x + (content.w - titleWidth) / 2,
+    content.y + 8
+  );
+
+  display.print(title);
+
+  //
+  // Team
+  //
+
+  display.setTextColor(TFT_CYAN, BGCOLOR);
+  display.setCursor(content.x + 8, content.y + 28);
+  display.print("ASU Capstone Team");
+
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+
+  display.setCursor(content.x + 8, content.y + 45);
+  display.print("Pennelope Suazo");
+
+  display.setCursor(content.x + 168, content.y + 45);
+  display.print("Alexander Martin");
+
+  display.setCursor(content.x + 8, content.y + 61);
+  display.print("David Rock");
+
+  display.setCursor(content.x + 168, content.y + 61);
+  display.print("Traver Johnson");
+
+  display.setCursor(content.x + 8, content.y + 77);
+  display.print("Chris Wadsworth");
+
+  //
+  // Team mentor
+  //
+
+  display.setTextColor(TFT_CYAN, BGCOLOR);
+  display.setCursor(content.x + 8, content.y + 101);
+  display.print("Team Mentor");
+
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+  display.setCursor(content.x + 8, content.y + 117);
+  display.print("John Clayton");
+
+  //
+  // Network
+  //
+
+  display.setTextColor(TFT_CYAN, BGCOLOR);
+  display.setCursor(content.x + 8, content.y + 145);
+  display.print("IP:");
+
+  display.setTextColor(TXTCOLOR, BGCOLOR);
+  display.setCursor(content.x + 32, content.y + 145);
+
+  if (ipAddress[0] != '\0')
+    display.print(ipAddress);
+  else
+    display.print("Not connected");
+
+  //
+  // License
+  //
+
+  display.setCursor(content.x + 8, content.y + 160);
+  display.print("GPLv3");
+
+  //
+  // Back
+  //
+
+  const char *backLabel = "Back";
+  int16_t backWidth = strlen(backLabel) * 6;
+
+  display.setTextColor(TFT_CYAN, BGCOLOR);
+
+  display.setCursor(
+    footer.x + (footer.w - backWidth) / 2,
+    footer.y + (footer.h - 8) / 2
+  );
+
+  display.print(backLabel);
+}
+
 // Draw the complete static LCR analyzer interface.
 // Common navigation is drawn first, followed by content belonging to the
 // currently selected top-level analyzer tab.
@@ -10225,7 +10432,10 @@ void drawLCRScreen()
       break;
 
     case LCR_TAB_SETTINGS:
-      drawLCRSettings();
+      if (lcrUIState == LCR_UI_ABOUT)
+        drawLCRAbout();
+      else
+        drawLCRSettings();
       break;
   }
 }
