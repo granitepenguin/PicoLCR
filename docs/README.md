@@ -7,6 +7,7 @@ This documentation describes the PicoLCR firmware and breadboard prototype at th
 
 ## Documentation map
 
+- [Build environment](build-environment.md) — Arduino-Pico setup, required libraries, TFT_eSPI configuration, and clean-install checklist.
 - [Architecture](architecture.md) — instrument modes, RP2040 core responsibilities, shared state, and major data flows.
 - [Hardware interface](hardware-interface.md) — Rev G analog signal chain, GPIO allocation, buses, ADC ownership, and hardware verification status.
 - [LCR measurement](lcr-measurement.md) — acquisition planning, Goertzel extraction, range/gain selection, impedance, and equivalent models.
